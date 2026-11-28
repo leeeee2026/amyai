@@ -51,7 +51,6 @@ menu "Amyai 音频硬件"
         int "I2S DOUT 引脚（ESP32 数据进 codec，-1 = 未配置）"
         default -1
 
-
 endmenu
 
 menu "Amyai 唤醒词"
@@ -255,5 +254,107 @@ menu "Amyai 排查开关"
         help
             开启后开机不连 WiFi，只启动唤醒/录音链路。
             用来判断麦克风断流是否和 WiFi/射频/供电有关。
+
+    config AMYAI_DIAG
+        bool "诊断日志（开发用）"
+        default y
+        help
+            总开关。关闭后所有 AMYAI_DIAG* 调用编译成空语句，
+            连格式化字符串常量都不会进固件（零 Flash、零 CPU 开销）。
+
+            上线固件建议关闭。
+
+    config AMYAI_DIAG_VERBOSE
+        bool "详细诊断（5 秒统计 / 打断状态 / 闪避）"
+        depends on AMYAI_DIAG
+        default y
+        help
+            更细的诊断：录音电平、VAD 帧数、AEC 参考占比、
+            打断与闪避的运行时状态。
+
+            开发时打开用来定位问题；上线固件必须关闭，
+            这些日志每 5 秒一条，长期运行会占串口带宽。
+
+endmenu
+
+menu "Amyai 语音门控（VAD）"
+
+    config AMYAI_VAD_GATE
+        bool "人声门控（防止环境音误触发）"
+        default y
+        help
+            AFE 内部的人声检测（神经网络 VADNet 或 WebRTC VAD）。
+            打开后，只有它判定"有人声"的那段时间，能量阈值才被采信，
+            这样电视声、关门声这类"很响但不像人声"的声音就不会误触发。
+            关闭则退回到纯能量阈值判断（旧行为）。
+
+    config AMYAI_VAD_GATE_MS
+        int "VAD 人声有效期（毫秒）"
+        depends on AMYAI_VAD_GATE
+        range 100 800
+        default 300
+        help
+            AFE 每 32ms 更新一次人声判定。这个值决定"多久之内出现过人声"才算有效。
+            默认 300ms，与 Silero VAD 的 speech_pad_ms 默认值一致。
+
+    config AMYAI_VAD_MIN_SPEECH_MS
+        int "最短人声时长（毫秒）"
+        depends on AMYAI_VAD_GATE
+        range 64 1000
+        default 250
+        help
+            连续多久才算"一段人声"。短于这个时长的声音当噪声丢弃。
+            业界默认：Silero VAD 的 min_speech_duration_ms = 250。
+
+    config AMYAI_VAD_MIN_NOISE_MS
+        int "最短静音时长（毫秒）"
+        depends on AMYAI_VAD_GATE
+        range 100 2000
+        default 500
+        help
+            静音持续多久算"说完了"。
+            业界默认：ZEGO SilenceSegmentation = 500ms，
+            讯飞建议断句静音 300~500ms、最大静音 800~1200ms。
+
+endmenu
+
+menu "Amyai 回声消除（AEC）"
+
+    config AMYAI_AEC
+        bool "启用声学回声消除（AEC）"
+        default y
+        help
+            打开后 AFE 会接收"麦克风 + 喇叭参考"两路信号，把喇叭自己发出的声音
+            从麦克风里消掉。这样设备播报时也能继续听，才能实现"打断"。
+            关闭则回到旧行为（播报期间不聆听）。
+
+    config AMYAI_AEC_REF_DELAY_MS
+        int "参考信号延迟补偿（毫秒）"
+        depends on AMYAI_AEC
+        range 0 200
+        default 95
+        help
+            麦克风听到喇叭的声音，比我们把数据写进 I2S 晚"DMA 缓冲 + 空气传播"这么久。
+            参考信号要相应往回退同样的时间，否则 AEC 对不齐、消不干净。
+            调参方法：播报时看串口 AEC 诊断，如果残留回声大就微调这个值（每次 ±10ms）。
+
+    config AMYAI_BARGE_IN
+        bool "支持打断（播报中直接说话可打断）"
+        depends on AMYAI_AEC
+        default y
+        help
+            打开后，设备播报时也会继续听（靠 AEC 消掉自己的声音）。
+            检测到持续人声就立刻停止播报、转入录音，用户不用等它说完。
+            依赖 AEC：没有回声消除时打开这个，喇叭声会被当成人在说话，
+            设备会自己打断自己。
+
+    config AMYAI_BARGE_MIN_MS
+        int "打断需要的人声时长（毫秒）"
+        depends on AMYAI_BARGE_IN
+        range 100 1500
+        default 300
+        help
+            播报中要连续说多久才认为用户真的要打断。
+            业界通用值 250~300ms。
 
 endmenu

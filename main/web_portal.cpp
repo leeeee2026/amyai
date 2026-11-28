@@ -145,7 +145,12 @@ void do_scan()
     if (num > 24) {
         num = 24;   // 最多取 24 个，够用且省内存
     }
-    auto* recs = static_cast<wifi_ap_record_t*>(calloc(num, sizeof(wifi_ap_record_t)));
+    // ★ 放 PSRAM：扫描记录几十 KB，别占内部 RAM
+    auto* recs = static_cast<wifi_ap_record_t*>(
+        heap_caps_calloc(num, sizeof(wifi_ap_record_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (recs == nullptr) {
+        recs = static_cast<wifi_ap_record_t*>(calloc(num, sizeof(wifi_ap_record_t)));
+    }
     if (recs == nullptr) {
         return;
     }

@@ -43,6 +43,13 @@ bool is_sentence_end(char c)
 // 按中文/英文标点切句。中文标点（。！？；）是 3 字节 UTF-8，逐字节比对。
 void split_sentences()
 {
+    // ★ 动态切分粒度：段数越少，段间"重新合成"的空白越少
+    //   第一段：小粒度（尽快开播）
+    //   后续段：大粒度（攒够再合成，避免每句一个请求导致 0.7~1s 空洞）
+    const bool first = (s_spoken == 0);
+    const size_t soft_chars = first ? kMaxSentenceChars : 120;   // 允许在句号处切的最小长度
+    const size_t hard_chars = first ? kMaxSentenceChars : 260;   // 到这么长就找逗号切
+
     size_t i = 0;
     while (i < s_text.size()) {
         size_t cut = std::string::npos;
@@ -50,30 +57,26 @@ void split_sentences()
 
         for (size_t k = i; k < s_text.size(); ++k) {
             const unsigned char c = static_cast<unsigned char>(s_text[k]);
-            // 。 = E3 80 82 / ！ = EF BC 81 / ？ = EF BC 9F / ； = EF BC 9B
-            if (c == 0xE3 && k + 2 < s_text.size() &&
-                static_cast<unsigned char>(s_text[k + 1]) == 0x80 &&
-                static_cast<unsigned char>(s_text[k + 2]) == 0x82) {
-                cut = k + 3;
-                cut_len = 3;
-                break;
-            }
-            if (c == 0xEF && k + 2 < s_text.size()) {
-                const unsigned char c1 = static_cast<unsigned char>(s_text[k + 1]);
-                const unsigned char c2 = static_cast<unsigned char>(s_text[k + 2]);
-                if (c1 == 0xBC && (c2 == 0x81 || c2 == 0x9F || c2 == 0x9B)) {
-                    cut = k + 3;
-                    cut_len = 3;
-                    break;
-                }
-            }
-            if (is_sentence_end(static_cast<char>(c))) {
+            const size_t used = k - i;
+            // 句号/问号/叹号/分号：只有攒够 soft_chars 才在这里断开
+            const bool sentence_end =
+                (c == 0xE3 && k + 2 < s_text.size() &&
+                 static_cast<unsigned char>(s_text[k + 1]) == 0x80 &&
+                 static_cast<unsigned char>(s_text[k + 2]) == 0x82) ||
+                (c == 0xEF && k + 2 < s_text.size() &&
+                 static_cast<unsigned char>(s_text[k + 1]) == 0xBC &&
+                 (static_cast<unsigned char>(s_text[k + 2]) == 0x81 ||
+                  static_cast<unsigned char>(s_text[k + 2]) == 0x9F ||
+                  static_cast<unsigned char>(s_text[k + 2]) == 0x9B)) ||
+                is_sentence_end(static_cast<char>(c));
+            if (sentence_end && used >= soft_chars) {
                 cut = k + 1;
                 cut_len = 1;
+                if (c == 0xE3 || c == 0xEF) { cut = k + 3; cut_len = 3; }
                 break;
             }
             // 太长就在逗号处切开：， = EF BC 8C / , = 0x2C
-            if (k - i >= kMaxSentenceChars) {
+            if (used >= hard_chars) {
                 if (c == 0xEF && k + 2 < s_text.size() &&
                     static_cast<unsigned char>(s_text[k + 1]) == 0xBC &&
                     static_cast<unsigned char>(s_text[k + 2]) == 0x8C) {
@@ -161,13 +164,29 @@ void consumer_task(void*)
             continue;
         }
         if (item == nullptr) {
-            // 结束标记：本轮播完
+            // 结束标记：把管道里剩下的音频播完、关闭音频流，本轮才算真正结束
+            tts_flush();
             s_done_flag = true;
             xSemaphoreGive(s_done);
             continue;
         }
-        tts_speak(item);
+        // ★ last_segment=false：推进播放管道就返回，让下一句立刻开始合成（预取）
+        //   这样句与句之间就不会出现"等前一句播完再请求下一句"的 0.7~1 秒空白
+        tts_speak(item, false);
         free(item);
+        // 被打断：清空队列里还没播的句子，收尾音频流，本轮立即结束
+        if (tts_is_cancelled()) {
+            char* pending = nullptr;
+            while (xQueueReceive(s_queue, &pending, 0) == pdTRUE) {
+                if (pending != nullptr) {
+                    free(pending);
+                }
+            }
+            tts_flush();
+            s_done_flag = true;
+            xSemaphoreGive(s_done);
+            ESP_LOGW(kTag, "已打断：丢弃剩余句子");
+        }
     }
 }
 
@@ -188,7 +207,8 @@ bool reply_player_init()
     // ★ 任务栈放 PSRAM：这个任务要跑 TTS 的 TLS 握手，实测需要 20KB
     //   （12KB 会在 mbedtls_ssl_handshake 里栈溢出 panic）。
     //   放 PSRAM 是为了不挤爆内部 RAM（内部堆崩了会导致 lwip 分配失败、DNS 崩溃）。
-    if (xTaskCreateWithCaps(consumer_task, "reply_play", 20 * 1024, nullptr, 4,
+    // ★ 优先级 3：合成是后台活，要主动给音频播放让路（播放任务优先级 8）
+    if (xTaskCreateWithCaps(consumer_task, "reply_play", 20 * 1024, nullptr, 3,
                             nullptr, MALLOC_CAP_SPIRAM) != pdPASS) {
         ESP_LOGE(kTag, "播放任务创建失败");
         return false;
@@ -201,6 +221,7 @@ void reply_player_begin()
     if (s_lock == nullptr || s_queue == nullptr) {
         return;   // 初始化失败：直接不播，不影响主流程
     }
+    tts_clear_cancel();   // 新一轮对话：清掉上一轮可能残留的打断标志
     xSemaphoreTake(s_lock, portMAX_DELAY);
     s_text.clear();
     s_pending.clear();

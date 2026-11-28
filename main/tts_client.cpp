@@ -8,6 +8,7 @@
 #include "cJSON.h"
 #include "esp_crt_bundle.h"
 #include "esp_heap_caps.h"
+#include "freertos/idf_additions.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -17,6 +18,7 @@
 #include "sdkconfig.h"
 
 #include "audio_hub.h"
+#include "diag.h"
 
 namespace {
 
@@ -27,6 +29,29 @@ constexpr const char* kTtsUrl =
     "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation";
 
 constexpr int kMaxChars = 550;     // 接口上限 600，留点余量
+
+// ★ 当前是否有一条正在播放的 TTS 音频流。
+//   连续多段语音复用同一条流（不 pipe_reset），上一段还在播时下一段已经在合成，
+//   这样段与段之间就没有"重新建连 + 等首包"的空白了。
+bool s_stream_open = false;
+bool s_paused_by_tts = false;     // 录音暂停是否由 TTS 加的（由 tts_flush 解除）
+
+// ★ 幂等的暂停控制：只关心"当前该不该暂停"，不依赖 s_stream_open 之类会漏复位的状态。
+//   以前写成 if (!s_stream_open) { 暂停 }，一旦 s_stream_open 漏复位，
+//   之后所有播报都不会暂停录音 —— 设备把自己的播报录进去，形成"自己跟自己聊天"的死循环。
+void note_spoken(const std::string& text);   // 前向声明（实现在文件末尾）
+
+void tts_set_paused(bool on)
+{
+    if (on && !s_paused_by_tts) {
+        wake_pause_listening(true);
+        s_paused_by_tts = true;
+    } else if (!on && s_paused_by_tts) {
+        wake_pause_listening(false);
+        s_paused_by_tts = false;
+    }
+}
+volatile bool s_cancel = false;   // 打断请求：中止合成 + 清空播放
 
 char s_last_error[160] = "";
 
@@ -86,6 +111,11 @@ void pipe_push(const uint8_t* data, size_t len)
     if (s_pipe.buf == nullptr || len == 0) {
         return;
     }
+    // ★ 已被打断：丢弃后续音频，防止"刚停又被接上"
+    //   （预取模式下下一段可能正在下载，不拦的话会立刻续播）
+    if (s_cancel) {
+        return;
+    }
     xSemaphoreTake(s_pipe.lock, portMAX_DELAY);
     const size_t room = s_pipe.cap - s_pipe.count;
     if (len > room) {
@@ -110,11 +140,24 @@ void pipe_consumer(void*)
         vTaskDelete(nullptr);
         return;
     }
-    static int16_t mono[2048];
+    // ★ 放 PSRAM：静态数组会常驻内部 RAM，开了 AEC+VADNet 后内部 RAM 很紧张
+    constexpr size_t kMonoSamples = 2048;
+    static int16_t* mono = nullptr;
+    if (mono == nullptr) {
+        mono = static_cast<int16_t*>(heap_caps_malloc(kMonoSamples * sizeof(int16_t),
+                                                      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (mono == nullptr) {
+            mono = static_cast<int16_t*>(malloc(kMonoSamples * sizeof(int16_t)));
+        }
+        if (mono == nullptr) {
+            ESP_LOGE(kTag, "mono 缓冲分配失败");
+            return;
+        }
+    }
     while (true) {
         if (s_pipe.count > 0) {
             xSemaphoreTake(s_pipe.lock, portMAX_DELAY);
-            const size_t bytes_raw = std::min(s_pipe.count, (size_t)sizeof(mono));
+            const size_t bytes_raw = std::min(s_pipe.count, kMonoSamples * sizeof(int16_t));
             const size_t bytes = bytes_raw & ~static_cast<size_t>(1);   // ★ 必须是偶数，否则会把 16bit 采样切成两半
             const size_t first = std::min(bytes, s_pipe.cap - s_pipe.head);
             std::memcpy(mono, s_pipe.buf + s_pipe.head, first);
@@ -179,7 +222,8 @@ void pipe_start()
     s_pipe.eos = false;
     s_pipe.head = s_pipe.tail = s_pipe.count = 0;
     started = true;
-    xTaskCreate(pipe_consumer, "tts_play", 4096, nullptr, 4, nullptr);
+    // ★ 优先级 8：高于唤醒任务(5)，I2S 喂数据绝不能被打断，否则声音会卡
+    xTaskCreate(pipe_consumer, "tts_play", 4096, nullptr, 8, nullptr);
     ESP_LOGI(kTag, "播放管道就绪（缓冲 %u KB）", (unsigned)(s_pipe.cap / 1024));
 }
 
@@ -276,10 +320,24 @@ void feed_pcm(SseCtx* ctx, const uint8_t* data, size_t len)
         s_stream_gain = s_stream_gain * 0.85f + want * 0.15f;   // 慢速跟随，避免忽大忽小
     }
 
-    static int16_t scaled[4096];
+    // ★ 放 PSRAM：顺序扫描访问，PSRAM 有 cache，性能影响很小；省 8KB 内部 RAM
+    //   （注意：任务栈不放 PSRAM，栈是随机访问，音频路径对时序敏感）
+    constexpr size_t kScaledSamples = 4096;
+    static int16_t* scaled = nullptr;
+    if (scaled == nullptr) {
+        scaled = static_cast<int16_t*>(heap_caps_malloc(kScaledSamples * sizeof(int16_t),
+                                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (scaled == nullptr) {
+            scaled = static_cast<int16_t*>(malloc(kScaledSamples * sizeof(int16_t)));
+        }
+        if (scaled == nullptr) {
+            ESP_LOGE(kTag, "scaled 缓冲分配失败");
+            return;
+        }
+    }
     for (size_t off = 0; off < total;) {
         size_t cnt = total - off;
-        if (cnt > sizeof(scaled) / sizeof(scaled[0])) cnt = sizeof(scaled) / sizeof(scaled[0]);
+        if (cnt > kScaledSamples) cnt = kScaledSamples;
         for (size_t i = 0; i < cnt; ++i) {
             int v = static_cast<int>(src[off + i] * s_stream_gain);
             if (v > 32767) v = 32767;
@@ -341,10 +399,21 @@ void handle_sse_data(SseCtx* ctx, const char* json)
         ctx->rate = wi.rate;
         ctx->channels = wi.channels;
         pipe_start();
-        pipe_reset(wi.rate, wi.channels);
-        if (!audio_hub_stream_begin(AUDIO_PRIO_TTS)) {
-            ctx->error = true;
-            return;
+        // ★ 预取关键：只有"当前没有正在播的流"时才重置管道
+        //   （pipe_reset 会清空缓冲，每段都调的话上一段剩余音频就丢了，
+        //    必然出现段间空白）。连续多段共用一条流 = 无缝衔接。
+        const bool need_new_stream = !s_stream_open ||
+                                     wi.rate != s_pipe.rate || wi.channels != s_pipe.channels;
+        if (need_new_stream) {
+            if (s_stream_open) {
+                audio_hub_stream_end();     // 极少见：采样率变了，只能断一次
+            }
+            pipe_reset(wi.rate, wi.channels);
+            if (!audio_hub_stream_begin(AUDIO_PRIO_TTS)) {
+                ctx->error = true;
+                return;
+            }
+            s_stream_open = true;
         }
         ctx->playing = true;
         if (g_tts_t0_us > 0) {
@@ -364,6 +433,9 @@ esp_err_t sse_event(esp_http_client_event_t* evt)
     auto* ctx = static_cast<SseCtx*>(evt->user_data);
     if (ctx == nullptr) {
         ctx = s_cur_ctx;   // 复用连接时 user_data 固定为 nullptr，用当前请求的 ctx
+    }
+    if (s_cancel) {
+        return ESP_FAIL;      // 让 esp_http_client 立刻中止本次传输
     }
     if (evt->event_id != HTTP_EVENT_ON_DATA || ctx == nullptr || ctx->error) {
         return ESP_OK;
@@ -400,7 +472,7 @@ esp_err_t sse_event(esp_http_client_event_t* evt)
 }
 
 // ---------------------------------------------------------------- 单段合成
-bool speak_once(const std::string& text)
+bool speak_once(const std::string& text, bool last_segment)
 {
     const char* key = CONFIG_AMYAI_TTS_API_KEY;
     if (key == nullptr || key[0] == '\0') {
@@ -450,10 +522,11 @@ bool speak_once(const std::string& text)
     cfg.event_handler = sse_event;
     cfg.user_data = nullptr;              // 用全局 s_cur_ctx，便于复用连接
     cfg.crt_bundle_attach = esp_crt_bundle_attach;
-    cfg.timeout_ms = 30000;
-    cfg.buffer_size = 4096;
+    cfg.timeout_ms = 3000;   // 卡住时尽快失败，别拖 30 秒没声音
+    cfg.buffer_size = 8192;               // ★ 加大接收缓冲：小缓冲导致 TLS 记录读得太碎，吞吐上不去
     cfg.keep_alive_enable = true;         // ★ 复用 TLS 连接，省掉每次 400~600ms 握手
 
+    ESP_LOGI(kTag, "发起合成：%u 字节文本", (unsigned)text.size());
     esp_err_t err = ESP_FAIL;
     int status = 0;
     for (int attempt = 0; attempt < 2; ++attempt) {
@@ -479,8 +552,9 @@ bool speak_once(const std::string& text)
             break;
         }
         // 连接可能已被服务端关闭，扔掉重连一次
-        ESP_LOGW(kTag, "第 %d 次合成失败(err=%s status=%d)，重连重试",
-                 attempt + 1, esp_err_to_name(err), status);
+        ESP_LOGW(kTag, "第 %d 次合成失败(err=%s status=%d errno=%d)",
+                 attempt + 1, esp_err_to_name(err), status,
+                 esp_http_client_get_errno(s_tts_cli));
         if (s_tts_cli != nullptr) {
             esp_http_client_cleanup(s_tts_cli);
             s_tts_cli = nullptr;
@@ -492,15 +566,22 @@ bool speak_once(const std::string& text)
     }
     cJSON_free(body);
 
-    if (ctx.playing) {
-        // 等管道里的音频播完（最多等 15 秒），再关功放
+    const bool req_ok = (err == ESP_OK && status == 200 && ctx.playing && !ctx.error);
+    if (ctx.playing && (last_segment || !req_ok)) {
+        // ★ 只有"最后一段"或"出错"才等播完并关流。
+        //   中间段直接返回，让调用方立刻去合成下一段 —— 上一段的音频还在管道里播，
+        //   下一段的音频边下边接上去，听感是连续的（这就是预取）。
         s_pipe.eos = true;
         const int64_t deadline = esp_timer_get_time() + 15LL * 1000 * 1000;
         while (s_pipe.count > 0 && esp_timer_get_time() < deadline) {
             vTaskDelay(pdMS_TO_TICKS(30));
         }
-        vTaskDelay(pdMS_TO_TICKS(50));
+        vTaskDelay(pdMS_TO_TICKS(120));   // 等 DMA 余音放完（见 play_prompt 的说明）
         audio_hub_stream_end();
+        s_stream_open = false;
+        tts_set_paused(false);      // 最后一段自己收尾了，录音也要恢复
+    } else if (!last_segment && req_ok) {
+        ESP_LOGI(kTag, "本段已送入播放管道，继续合成下一段（预取）");
     }
     free(ctx.b64);
 
@@ -548,17 +629,22 @@ const char* tts_last_error()
     return s_last_error;
 }
 
-bool tts_speak(const std::string& text)
+bool tts_speak(const std::string& text, bool last_segment)
 {
     if (text.empty()) return false;
     set_error("");
 
-    // ★ 播报期间暂停录音：否则麦克风会把喇叭声录进去，ASR 认出"自己说的话"
-    //   当成新的用户输入 —— 实测会出现"它把自己讲的段子当成用户在问"的自激。
-    wake_pause_listening(true);
-    struct PauseGuard {
-        ~PauseGuard() { wake_pause_listening(false); }
-    } pause_guard;
+    // ★ 播报期间暂停录音：否则麦克风会把喇叭声录进去，ASR 认出"自己说的话"。
+    //   暂停要覆盖"整段话"，所以只在流还是关闭状态时加一次，
+    //   由 tts_flush() 负责解除（中间段不能解除，否则下一段会被自己录进去）。
+    // ★ 每次播报都确保处于"暂停录音"状态（幂等），不再看 s_stream_open
+    tts_set_paused(true);
+
+    // 登记"刚说了什么"：ASR 结果和自己播报高度相似时判定为自身回声
+    note_spoken(text);
+    if (!s_stream_open) {
+        s_cancel = false;      // 新一轮播报：清掉上一轮可能残留的打断标志
+    }
 
     size_t total_chars = 0;
     for (size_t i = 0; i < text.size(); ++i) {
@@ -566,7 +652,7 @@ bool tts_speak(const std::string& text)
     }
 
     if (total_chars <= kMaxChars) {
-        return speak_once(text);
+        return speak_once(text, last_segment);
     }
 
     ESP_LOGW(kTag, "文本 %u 字，超过上限，分段播报", (unsigned)total_chars);
@@ -574,10 +660,151 @@ bool tts_speak(const std::string& text)
     while (pos < text.size()) {
         const size_t cut = split_pos(text.substr(pos), kMaxChars * 3);
         const std::string seg = text.substr(pos, cut);
-        if (!speak_once(seg)) {
+        const bool last = (pos + cut >= text.size());
+        if (!speak_once(seg, last)) {
+            // 这一段失败：把已排队的音频正常收尾，避免流一直挂着
+            if (!last && s_stream_open) {
+                s_pipe.eos = true;
+                const int64_t deadline = esp_timer_get_time() + 10LL * 1000 * 1000;
+                while (s_pipe.count > 0 && esp_timer_get_time() < deadline) {
+                    vTaskDelay(pdMS_TO_TICKS(30));
+                }
+                audio_hub_stream_end();
+                s_stream_open = false;
+            }
             return false;
         }
         pos += cut;
     }
     return true;
+}
+// 收尾：把管道里剩下的音频播完，关闭音频流，恢复录音。
+// 连续多次 tts_speak(..., false) 预取之后必须调用。
+void tts_flush()
+{
+    if (!s_stream_open) {
+        tts_set_paused(false);
+        return;
+    }
+    s_pipe.eos = true;
+    const int64_t deadline = esp_timer_get_time() + 30LL * 1000 * 1000;
+    while (s_pipe.count > 0 && esp_timer_get_time() < deadline) {
+        vTaskDelay(pdMS_TO_TICKS(30));
+    }
+    vTaskDelay(pdMS_TO_TICKS(120));   // 等 DMA 余音放完
+    audio_hub_stream_end();
+    s_stream_open = false;
+    tts_set_paused(false);
+    ESP_LOGI(kTag, "TTS 流已收尾（管道清空、录音恢复）");
+}
+// ---------------------------------------------------------------- 打断支持
+void tts_request_cancel()
+{
+    s_cancel = true;
+    // 立刻清空播放管道（还没播出去的音频丢弃）
+    if (s_pipe.lock != nullptr) {
+        xSemaphoreTake(s_pipe.lock, portMAX_DELAY);
+        s_pipe.head = s_pipe.tail = s_pipe.count = 0;
+        s_pipe.eos = false;
+        xSemaphoreGive(s_pipe.lock);
+    }
+    ESP_LOGW(kTag, "收到打断请求：停止播报 + 中止合成");
+}
+
+bool tts_is_cancelled()
+{
+    return s_cancel;
+}
+
+void tts_clear_cancel()
+{
+    s_cancel = false;
+}
+// ---------------------------------------------------------------- 自回声文本过滤
+//
+// AEC 是"尽力而为"的信号域消除，实测小喇叭 + 近场麦克风消不干净：
+// 设备偶尔会把自己的播报录进去，形成"自己跟自己聊天"的死循环。
+// 这一层是决策域的兜底：我们清楚自己刚说过什么，ASR 结果和它高度相似
+// 就判定为自身回声，直接丢弃。开销只有一次字符串比较。
+namespace {
+
+constexpr int kSpokenHist = 4;          // 只保留最近几条播报
+constexpr int64_t kEchoWindowUs = 10LL * 1000 * 1000;   // 10 秒内才算"刚说过"
+constexpr float kEchoSim = 0.6f;        // 相似度阈值
+
+struct SpokenEntry {
+    char text[128];
+    int64_t ts_us;
+};
+SpokenEntry s_spoken[kSpokenHist];
+int s_spoken_pos = 0;
+
+// 最长公共子串长度（短文本足够快）
+size_t lcs_len(const char* a, size_t la, const char* b, size_t lb)
+{
+    // 逐字节即可：UTF-8 多字节的片段相似度对判定够用
+    static size_t prev[128];
+    static size_t cur[128];
+    size_t best = 0;
+    for (size_t j = 0; j <= lb && j < 128; ++j) {
+        prev[j] = 0;
+    }
+    for (size_t i = 1; i <= la && i < 128; ++i) {
+        cur[0] = 0;
+        for (size_t j = 1; j <= lb && j < 128; ++j) {
+            if (a[i - 1] == b[j - 1]) {
+                cur[j] = prev[j - 1] + 1;
+                if (cur[j] > best) {
+                    best = cur[j];
+                }
+            } else {
+                cur[j] = 0;
+            }
+        }
+        for (size_t j = 0; j <= lb && j < 128; ++j) {
+            prev[j] = cur[j];
+        }
+    }
+    return best;
+}
+
+void note_spoken(const std::string& text)
+{
+    if (text.empty()) {
+        return;
+    }
+    SpokenEntry& e = s_spoken[s_spoken_pos % kSpokenHist];
+    s_spoken_pos = s_spoken_pos + 1;
+    std::snprintf(e.text, sizeof(e.text), "%s", text.c_str());
+    e.ts_us = esp_timer_get_time();
+}
+
+}  // namespace
+
+bool tts_is_self_echo(const char* asr_text)
+{
+    if (asr_text == nullptr || asr_text[0] == '\0') {
+        return false;
+    }
+    const int64_t now = esp_timer_get_time();
+    const size_t la = std::strlen(asr_text);
+    for (int i = 0; i < kSpokenHist; ++i) {
+        const SpokenEntry& e = s_spoken[i];
+        if (e.text[0] == '\0' || now - e.ts_us > kEchoWindowUs) {
+            continue;
+        }
+        const size_t lb = std::strlen(e.text);
+        if (lb == 0) {
+            continue;
+        }
+        const size_t common = lcs_len(asr_text, la, e.text, lb);
+        const size_t shorter = (la < lb) ? la : lb;
+        const float sim = (shorter > 0) ? static_cast<float>(common) / shorter : 0.0f;
+        if (sim >= kEchoSim) {
+            AMYAI_DIAGW(kTag, "自回声拦截：ASR\"%.40s\" 与播报\"%.40s\" 相似度 %.0f%%",
+                        asr_text, e.text, sim * 100.0f);
+            return true;
+        }
+    }
+    return false;
 }

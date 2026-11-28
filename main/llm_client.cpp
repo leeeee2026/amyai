@@ -13,6 +13,7 @@
 #include <string>
 
 #include "cJSON.h"
+#include "tts_client.h"
 #include "esp_crt_bundle.h"
 #include "esp_err.h"
 #include "esp_http_client.h"
@@ -29,7 +30,9 @@ constexpr const char* kTag = "llm";
 constexpr const char* kUrl   = "https://open.bigmodel.cn/api/paas/v4/chat/completions";
 constexpr const char* kModel = "glm-4-flash";
 
-constexpr int kTimeoutMs = 20000;
+// ★ 强网优先：正常首字 0.5~2 秒。这个值是"socket 多久没数据就判死"，
+//   20 秒太久（碰到旧 keep-alive 连接会让用户干等）；10 秒足够覆盖慢速生成。
+constexpr int kTimeoutMs = 3000;
 
 // 对话上下文：保留最近几轮，让模型知道"再讲一个"是在接上一句
 constexpr int kMaxHistory = 3;
@@ -166,6 +169,10 @@ void emit_reply_delta(StreamCtx* ctx)
 
 esp_err_t stream_event(esp_http_client_event_t* evt)
 {
+    // 被打断：立刻中止大模型流式输出，省得它还在后台一直吐字
+    if (tts_is_cancelled()) {
+        return ESP_FAIL;
+    }
     if (evt->event_id != HTTP_EVENT_ON_DATA) {
         return ESP_OK;
     }

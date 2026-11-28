@@ -5,18 +5,40 @@
 // ---------------------------------------------------------------------------
 // 阿里云百炼（DashScope）语音合成
 //
-// 两步：
-//   1) POST 合成请求 -> 返回一个 WAV 文件 URL（24 小时有效）
-//   2) HTTPS GET 那个 URL -> 拿到 WAV -> 解析 -> 送 AudioHub 播放
+// 流式合成：POST 请求后服务端边合成边推音频，我们边收边播。
 //
-// 模型 qwen3-tts-flash，单次最多 600 字符，超长会自动分段播。
+// 预取（无缝衔接）的关键是 last_segment 参数：
+//   - 中间段传 false：音频推进播放管道后立刻返回，调用方马上去合成下一段，
+//     上一段的音频还在播，下一段的音频接上去 —— 听感连续
+//   - 最后一段传 true：等管道播完、关流、关功放
+//
+// 模型 qwen3-tts-flash，单次最多 600 字符，超长会自动分段。
 // ---------------------------------------------------------------------------
 
 // 初始化（目前只是打日志，鉴权走 Kconfig）
 void tts_init();
 
-// 把一段文字念出来，阻塞到播完。返回 false 表示失败。
-bool tts_speak(const std::string& text);
+// 把一段文字念出来。
+//   last_segment = true  -> 阻塞到播完（整段话的最后一句用）
+//   last_segment = false -> 推进播放管道就返回（预取模式，中间句用）
+// 返回 false 表示这一段的合成失败。
+bool tts_speak(const std::string& text, bool last_segment = true);
+
+// 把管道里剩余的音频播完并关闭音频流。
+// 连续用 tts_speak(..., false) 预取之后，必须调用一次本函数收尾。
+void tts_flush();
+
+// 打断：请求立刻停止播报并中止正在进行的合成
+void tts_request_cancel();
+
+// 是否处于"被打断"状态（流水线据此放弃后续句子）
+bool tts_is_cancelled();
+
+// 清除打断状态（新一轮对话开始时调用）
+void tts_clear_cancel();
+
+// 判断 ASR 结果是否是"设备自己的回声"（与最近播报内容高度相似）
+bool tts_is_self_echo(const char* asr_text);
 
 // 最近一次失败原因（给上层打日志用）
 const char* tts_last_error();

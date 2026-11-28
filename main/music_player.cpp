@@ -5,6 +5,7 @@
 #include <string>
 
 #include "esp_heap_caps.h"
+#include "freertos/idf_additions.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
@@ -192,7 +193,19 @@ bool parse_wav(const uint8_t* p, size_t n, WavInfo* out)
 // 只做一件事：从 HTTP 拉数据塞进环形缓冲，拉完就重连循环。
 void reader_task(void*)
 {
-    static uint8_t buf[4096];
+    // ★ 放 PSRAM：静态数组常驻内部 RAM，内部 RAM 要留给 AFE 和加密库
+    constexpr size_t kReadBufBytes = 4096;
+    static uint8_t* buf = nullptr;
+    if (buf == nullptr) {
+        buf = static_cast<uint8_t*>(heap_caps_malloc(kReadBufBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (buf == nullptr) {
+            buf = static_cast<uint8_t*>(malloc(kReadBufBytes));
+        }
+    }
+    if (buf == nullptr) {
+        ESP_LOGE(kTag, "读取缓冲分配失败");
+        vTaskDeleteWithCaps(nullptr);
+    }
     ESP_LOGI(kTag, "读取任务启动：%s", s_url.c_str());
 
     while (!s_stop) {
@@ -217,7 +230,7 @@ void reader_task(void*)
         ESP_LOGI(kTag, "连接成功，开始灌数据");
 
         // 读头部
-        int got = esp_http_client_read(cli, reinterpret_cast<char*>(buf), sizeof(buf));
+        int got = esp_http_client_read(cli, reinterpret_cast<char*>(buf), kReadBufBytes);
         WavInfo wi;
         if (got <= 0 || !parse_wav(buf, static_cast<size_t>(got), &wi)) {
             ESP_LOGE(kTag, "不是合法 WAV（%d 字节）", got);
@@ -236,7 +249,7 @@ void reader_task(void*)
         }
 
         while (!s_stop) {
-            const int n = esp_http_client_read(cli, reinterpret_cast<char*>(buf), sizeof(buf));
+            const int n = esp_http_client_read(cli, reinterpret_cast<char*>(buf), kReadBufBytes);
             if (n <= 0) {
                 break;                      // 文件播完，重连循环
             }
@@ -255,14 +268,27 @@ void reader_task(void*)
 
     s_ring.eof = true;
     ESP_LOGI(kTag, "读取任务退出");
-    vTaskDelete(nullptr);
+    vTaskDeleteWithCaps(nullptr);
 }
 
 // ---------------------------------------------------------------- 播放任务
 // 从环形缓冲取 PCM，匀速喂 I2S。缓冲攒够 1 秒才开播，避免开头断音。
 void player_task(void*)
 {
-    static int16_t pcm[2048];
+    // ★ 放 PSRAM（同上）
+    constexpr size_t kPcmSamples = 2048;
+    static int16_t* pcm = nullptr;
+    if (pcm == nullptr) {
+        pcm = static_cast<int16_t*>(heap_caps_malloc(kPcmSamples * sizeof(int16_t),
+                                                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (pcm == nullptr) {
+            pcm = static_cast<int16_t*>(malloc(kPcmSamples * sizeof(int16_t)));
+        }
+    }
+    if (pcm == nullptr) {
+        ESP_LOGE(kTag, "播放缓冲分配失败");
+        vTaskDeleteWithCaps(nullptr);
+    }
     constexpr size_t kPrebufferBytes = 8000;   // 约 250ms（16kHz 16bit），够起播即可
 
     ESP_LOGI(kTag, "播放任务启动，等待预缓冲…");
@@ -274,7 +300,7 @@ void player_task(void*)
     if (s_stop || s_ring.count < 2) {
         ESP_LOGE(kTag, "预缓冲失败（%d ms 内没拿到音频），放弃播放", wait_ms);
         s_playing = false;
-        vTaskDelete(nullptr);
+        vTaskDeleteWithCaps(nullptr);
         return;
     }
     ESP_LOGI(kTag, "预缓冲 %u 字节，开始播放", (unsigned)s_ring.count);
@@ -282,12 +308,12 @@ void player_task(void*)
     if (!audio_hub_stream_begin(AUDIO_PRIO_MUSIC)) {
         ESP_LOGE(kTag, "占用音频通道失败");
         s_playing = false;
-        vTaskDelete(nullptr);
+        vTaskDeleteWithCaps(nullptr);
         return;
     }
 
     while (!s_stop) {
-        const size_t n = ring_pop(reinterpret_cast<uint8_t*>(pcm), sizeof(pcm));
+        const size_t n = ring_pop(reinterpret_cast<uint8_t*>(pcm), kPcmSamples * sizeof(int16_t));
         if (n < 2) {
             if (s_ring.eof && s_ring.count == 0) {
                 break;
@@ -315,7 +341,7 @@ void player_task(void*)
     audio_hub_stream_end();
     s_playing = false;
     ESP_LOGI(kTag, "播放任务退出");
-    vTaskDelete(nullptr);
+    vTaskDeleteWithCaps(nullptr);
 }
 
 // 只重置状态，不释放内存/信号量——避免任务还在退出时被删掉导致崩溃
@@ -376,8 +402,11 @@ static bool start_track(const char* file, const char* name)
     s_playing = true;
 
     ESP_LOGI(kTag, "曲目「%s」-> %s", name, s_url.c_str());
-    if (xTaskCreate(reader_task, "music_rd", 6144, nullptr, 3, nullptr) != pdPASS ||
-        xTaskCreate(player_task, "music_pl", 6144, nullptr, 4, nullptr) != pdPASS) {
+    // ★ 任务栈放 PSRAM（每个 6KB），内部 RAM 留给 AFE 和加密库
+    if (xTaskCreateWithCaps(reader_task, "music_rd", 6144, nullptr, 3, nullptr,
+                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS ||
+        xTaskCreateWithCaps(player_task, "music_pl", 6144, nullptr, 4, nullptr,
+                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
         ESP_LOGE(kTag, "创建任务失败");
         s_stop = true;
         s_playing = false;

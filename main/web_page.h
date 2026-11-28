@@ -392,11 +392,6 @@ body::before{content:"";position:fixed;inset:0;pointer-events:none;
 
   <!-- 高级 -->
   <section class="pane" id="pane-adv">
-    <div class="card">
-      <h2><span class="bar"></span>固件升级</h2>
-      <button class="btn soft" onclick="toast('已是最新版本')">检查更新</button>
-      <p class="tip">连接 Wi-Fi 后可检查更新。</p>
-    </div>
     <div class="sect"><div class="line"><span>危 险 操 作</span></div></div>
     <div class="card">
       <h2><span class="bar" style="background:linear-gradient(180deg,#F87171,#FCA5A5)"></span>恢复出厂设置</h2>

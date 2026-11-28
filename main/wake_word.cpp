@@ -33,6 +33,7 @@
 #include "prompt_zai_de.h"
 #include "audio_hub.h"
 #include "music_player.h"
+#include "tts_client.h"
 
 namespace {
 
@@ -52,6 +53,7 @@ i2s_chan_handle_t s_tx = nullptr;
 //   另外带 5 秒超时自恢复：任何异常导致暂停没被解除，也不会让设备永远听不见。
 int s_listen_pause_cnt = 0;
 int64_t s_pause_since_us = 0;
+int64_t s_pause_end_us = 0;     // 播报结束时刻（AEC 收敛保护期用）
 
 // 跨任务读写用原子操作，避免数据竞争，也避开 volatile 自增的编译告警
 inline int pause_cnt_get() { return __atomic_load_n(&s_listen_pause_cnt, __ATOMIC_ACQUIRE); }
@@ -222,7 +224,18 @@ void play_prompt()
     // 延迟 500ms 再播：和本地应答保持一致的节奏
     vTaskDelay(pdMS_TO_TICKS(500));
     const int slow_rate = kPromptZaiDeRate * 85 / 100;
+    // ★ 提示音必须"暂停录音 → 播 → 恢复录音"：
+    //   1) 否则提示音会被录进缓冲，VAD 把它当人声 → 静音 450ms 就提前断句
+    //      （用户还没开口窗口就关了，表现为"要说两次"）
+    //   2) 恢复时 wake_pause_listening 会置 s_pause_end_us，
+    //      后面的 500ms "AEC 收敛保护期"才有依据
+    wake_pause_listening(true);
     audio_hub_play_pcm(kPromptZaiDe, kPromptZaiDeLen, slow_rate, AUDIO_PRIO_PROMPT);
+    // ★ 等 I2S DMA 里的余音放完（93ms）再恢复录音：
+    //   播放函数返回只代表"写完"，喇叭其实还在响；这段尾音 AEC 无法消除
+    //   （参考信号已经没了），留着会被 VAD 当成人声。
+    vTaskDelay(pdMS_TO_TICKS(120));
+    wake_pause_listening(false);
 }
 
 // ---------------------------------------------------------------- AFE
@@ -240,7 +253,13 @@ esp_err_t init_afe()
 
     std::strncpy(s_model_name, CONFIG_AMYAI_WAKE_MODEL, sizeof(s_model_name) - 1);
 
-    afe_config_t* cfg = afe_config_init("M", s_models, AFE_TYPE_SR, AFE_MODE_HIGH_PERF);
+    // 输入格式：M=麦克风，R=播放参考通道（AEC 必需），N=未使用
+#if CONFIG_AMYAI_AEC
+    const char* input_fmt = "MR";     // 1 路麦克风 + 1 路喇叭参考
+#else
+    const char* input_fmt = "M";      // 只有麦克风
+#endif
+    afe_config_t* cfg = afe_config_init(input_fmt, s_models, AFE_TYPE_SR, AFE_MODE_HIGH_PERF);
     if (cfg == nullptr) {
         ESP_LOGE(kTag, "afe_config_init 失败");
         return ESP_FAIL;
@@ -248,6 +267,48 @@ esp_err_t init_afe()
     cfg->wakenet_init = true;
     cfg->wakenet_model_name = s_model_name;
     cfg->pcm_config.sample_rate = kAfeRate;
+
+    // ★ 显式关闭降噪（NS）
+    //   esp-sr 对 AFE_TYPE_SR（语音识别）本来就默认不启用 NS：
+    //     - WakeNet 和云端 ASR 自身抗噪，NS 的谱减失真反而会降低唤醒/识别率
+    //     - 我们已经用 AEC（消自己回声）+ VADNet（只放人声段）做净化
+    //   注意：esp-sr 的 NS 库（libnsnet3）仍会被 AFE 的模型注册表引用进固件，
+    //         这部分静态占用去不掉；能省的是运行时缓冲。
+    cfg->ns_init = false;
+#if CONFIG_AMYAI_AEC
+    // 打开声学回声消除：AFE 的输入变成"麦克风 + 参考信号"两路交织，
+    // 输出的是消掉喇叭声音之后的干净人声。这样播报时也能继续听（打断的前提）。
+    cfg->aec_init = true;
+    // ★ NLP 用 AGGR（最强回声抑制）。
+    //   曾降到 NORMAL 想保住双讲时的人声，结果残留回声被 VAD 当成人声，
+    //   播报中途"自己打断自己"（笑话只讲开头）。
+    //   现在音量 50%、麦克风不再削顶，AEC 工作条件好得多，
+    //   AGGR 下用户人声仍有希望保留 —— 以实测为准。
+    cfg->aec_nlp_level = AEC_NLP_LEVEL_AGGR;
+#endif
+#if CONFIG_AMYAI_VAD_GATE
+    // 人声检测优先用神经网络模型（vadnet1_medium），没有就退回 WebRTC。
+    // 业界早已从 GMM(WebRTC) 转向神经网络 VAD（Silero 那一类）：
+    // 安静房间里 WebRTC 也会把底噪大面积判成人声（实测 106/156 帧），
+    // 换 VADNet 后同样的环境只剩个位数帧。
+    cfg->vad_init = true;
+    char* vad_model = esp_srmodel_filter(s_models, ESP_VADN_PREFIX, nullptr);
+    if (vad_model != nullptr) {
+        cfg->vad_model_name = vad_model;
+        ESP_LOGI(kTag, "VAD 使用神经网络模型：%s", vad_model);
+    } else {
+        // 退回 WebRTC：mode 2 是业界推荐默认值（0 最宽松、3 最严格）
+        cfg->vad_mode = VAD_MODE_2;
+        ESP_LOGW(kTag, "分区里没有 VADNet 模型，退回 WebRTC VAD（mode 2）");
+    }
+    // 参数取业界默认：
+    //   最短人声 250ms  <- Silero min_speech_duration_ms
+    //   最短静音 500ms  <- ZEGO SilenceSegmentation / 讯飞断句建议
+    //   前置延迟 300ms  <- Silero speech_pad_ms
+    cfg->vad_min_speech_ms = CONFIG_AMYAI_VAD_MIN_SPEECH_MS;
+    cfg->vad_min_noise_ms  = CONFIG_AMYAI_VAD_MIN_NOISE_MS;
+    cfg->vad_delay_ms      = CONFIG_AMYAI_VAD_GATE_MS;
+#endif
 
     s_afe = esp_afe_handle_from_config(cfg);
     if (s_afe == nullptr) {
@@ -276,23 +337,48 @@ void WakeWord::run()
 {
     const int chunk = s_afe->get_feed_chunksize(s_afe_data);
     const int ch    = s_afe->get_feed_channel_num(s_afe_data);
-    const int need  = chunk * ch;
+    const int need  = chunk;          // ★ 固定按"单声道样本数"计，通道交织单独处理
 
-    ESP_LOGI(kTag, "AFE: chunk=%d 通道=%d 每次喂 %d 个样本", chunk, ch, need);
+    ESP_LOGI(kTag, "AFE: chunk=%d 通道=%d（%s）", chunk, ch,
+             (ch >= 2) ? "麦克风+参考信号，AEC 已开" : "仅麦克风");
 
     // 硬件采集缓冲：44.1kHz 立体声
     constexpr int kHwFrames = 512;
     static int16_t hw[kHwFrames * 2];
 
-    int16_t* feed = static_cast<int16_t*>(
+    // 麦克风单声道样本（AFE 的每帧输入）
+    int16_t* mono = static_cast<int16_t*>(
         heap_caps_malloc(need * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (feed == nullptr) {
-        feed = static_cast<int16_t*>(malloc(need * sizeof(int16_t)));
+    if (mono == nullptr) {
+        mono = static_cast<int16_t*>(malloc(need * sizeof(int16_t)));
     }
-    if (feed == nullptr) {
-        ESP_LOGE(kTag, "缓冲分配失败");
+    if (mono == nullptr) {
+        ESP_LOGE(kTag, "麦克风缓冲分配失败");
         vTaskDelete(nullptr);
     }
+
+    // 最终喂给 AFE 的缓冲：开了 AEC 就是 [mic, ref] 交织
+    int16_t* feed = static_cast<int16_t*>(
+        heap_caps_malloc(need * 2 * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (feed == nullptr) {
+        feed = static_cast<int16_t*>(malloc(need * 2 * sizeof(int16_t)));
+    }
+    if (feed == nullptr) {
+        ESP_LOGE(kTag, "交织缓冲分配失败");
+        vTaskDelete(nullptr);
+    }
+
+#if CONFIG_AMYAI_AEC
+    // AEC 参考信号缓冲 + 延迟补偿（毫秒 -> 采样点）
+    int16_t* refbuf = static_cast<int16_t*>(malloc(need * sizeof(int16_t)));
+    const int aec_delay = CONFIG_AMYAI_AEC_REF_DELAY_MS * kAfeRate / 1000;
+    uint32_t aec_active_cnt = 0;    // 播放中（参考有效）的帧数，诊断用
+    uint32_t aec_frame_cnt  = 0;
+    if (refbuf == nullptr) {
+        ESP_LOGE(kTag, "参考信号缓冲分配失败");
+        vTaskDelete(nullptr);
+    }
+#endif
 
     // 降采样状态
     float pos = 0.0f;      // 下一个输出样本在输入块中的位置
@@ -358,8 +444,31 @@ void WakeWord::run()
     int quiet_chunks = 0;      // 人声之后连续安静的 10ms 块数
     int total_chunks = 0;      // 本次录音总块数（用于最短录音保护）
     int speech_chunks = 0;     // 连续有声的块数（要求持续 150ms 才算开始说话）
+    int speech_total = 0;      // 本次录音累计有声道块数（不因静音清零）：关窗要求 ≥400ms 语音
     int noise_pk = 1200;       // 环境底噪峰值估计（自适应）
     uint32_t vad_pk = 0;       // 当前 10ms 块的峰值
+    bool barge_done = false;   // 本轮播报是否已经触发过打断
+#if CONFIG_AMYAI_BARGE_IN
+    bool barge_ok = false;     // 当前是否允许打断（AEC 收敛后）
+    int  barge_tick = 0;       // 10ms 节拍计数
+    int  echo_pk = 0;          // 播放期间的残余回声峰值基线（自适应）
+    int64_t barge_last_us = 0; // 上次打断时刻（冷却用）
+#endif
+
+#if CONFIG_AMYAI_VAD_GATE
+    // ★ WebRTC VAD 人声门控
+    //   AFE 内部一直在跑 VAD(WebRTC)（基于频谱的人声检测，纯本地），
+    //   以前我们没用它的结果，只靠"能量超过底噪 N 倍"判断说话，
+    //   结果电视声、关门声这类"很响但不像人声"的声音会误触发。
+    //   现在要求：能量达标 AND 最近 CONFIG_AMYAI_VAD_GATE_MS 内 VAD 报过人声。
+    int64_t afe_speech_us = 0;      // 最近一次 VAD 判定为人声的时刻
+    int vad_run_frames = 0;         // VAD 连续判为人声的帧数（每帧 32ms），打断判据
+    bool afe_vad_now = false;       // 当前 VAD 帧的瞬时判定（人声/非人声），录音断句用
+    int64_t vad_last_speech_us = 0; // 最近一次 VAD 判定人声的时刻（闪避恢复用）
+    uint32_t afe_speech_cnt = 0;    // 累计人声帧（诊断）
+    uint32_t afe_frame_cnt  = 0;    // 累计帧（诊断）
+    uint32_t vad_reject_cnt = 0;    // 因 VAD 否决而丢弃的"响但不似人声"次数（诊断）
+#endif
 
     while (true) {
         // 配置模式暂停：不读 I2S、不喂 AFE，把 CPU 和音频通道让给配置页面
@@ -382,6 +491,7 @@ void WakeWord::run()
                 quiet_chunks = 0;
                 total_chunks = 0;
                 speech_chunks = 0;
+                speech_total = 0;
                 silent_secs = 0;
             }
             vTaskDelay(pdMS_TO_TICKS(100));
@@ -433,11 +543,53 @@ void WakeWord::run()
             const int16_t b = (i0 + 1 < frames) ? hw[(i0 + 1) * 2 + (use_left ? 0 : 1)] : a;
             const int16_t v = static_cast<int16_t>(a + (b - a) * frac);
 
-            feed[filled++] = v;
+            mono[filled++] = v;
 
             // 录音状态：把降采样后的 16k 样本存进缓冲
             const bool listen_paused = (pause_cnt_get() > 0);
-            if (recording && listen_paused) {
+#if CONFIG_AMYAI_BARGE_IN
+            // ★ 打断（barge-in）：靠 AEC 把喇叭自己的声音消掉，播报期间也继续听。
+            //   但播报刚开始的 600ms 内仍按"暂停"处理：AEC 还没收敛，
+            //   起播瞬态容易被误判成人声，导致"自己把自己打断"。
+            //   每 10ms 才更新一次窗口，避免每个样本都读一次定时器。
+            if (--barge_tick <= 0) {
+                barge_tick = kAfeRate / 100;
+                barge_ok = listen_paused &&
+                           (esp_timer_get_time() - s_pause_since_us > 600LL * 1000);   // 600ms：AEC 收敛需要时间
+                if (!listen_paused) {
+                    barge_done = false;   // 播报结束，下一轮可以再次打断
+                    audio_hub_set_duck(100);   // 没在播报：恢复正常音量
+                } else {
+                    // 播报中：人声停了 300ms 就把音量放回去，
+                    // 否则每说一句话后面整段播报都被压在 21%
+                    if (vad_last_speech_us == 0 ||
+                        esp_timer_get_time() - vad_last_speech_us > 300LL * 1000) {
+                        audio_hub_set_duck(100);
+                    }
+                }
+            }
+            const bool barge_window = barge_ok;
+#else
+            const bool barge_window = false;
+#endif
+            // ★ 播报期间也要"开一个录音窗口"，否则 VAD 检测代码根本不执行
+            //   （播报时正常流程里 recording 是 false，等于关掉了耳朵）
+            if (barge_window && !recording && enabled_ && !mic_dead) {
+                recording = true;
+                rec_fill = 0;
+                afe_fill = 0;
+                speech_start = 0;
+                vad_acc = 0;
+                vad_n = 0;
+                speech_seen = false;
+                quiet_chunks = 0;
+                total_chunks = 0;
+                speech_chunks = 0;
+                speech_total = 0;
+            }
+            const bool discard_input = listen_paused && !barge_window;
+
+            if (recording && discard_input) {
                 // 提示音正在播：这期间的音频丢掉，播完从零开始一个新窗口，
                 // 避免喇叭声被录进来污染下一句。
                 rec_fill = 0;
@@ -449,8 +601,9 @@ void WakeWord::run()
                 quiet_chunks = 0;
                 total_chunks = 0;
                 speech_chunks = 0;
+                speech_total = 0;
             }
-            if (recording && rec != nullptr && !listen_paused && !mic_dead) {
+            if (recording && rec != nullptr && !discard_input && !mic_dead) {
                 // ★ 硬保护：绝不能写越界（越界会破坏堆，导致状态机卡死）
                 if (rec_fill < kRecordSamples) {
                     rec[rec_fill++] = v;
@@ -489,10 +642,63 @@ void WakeWord::run()
                                                     ? ((noise_pk * 2 > 1800) ? (noise_pk * 2) : 1800)
                                                     : ((noise_pk * 2 > 2000) ? (noise_pk * 2) : 2000);
 
+#if CONFIG_AMYAI_VAD_GATE
+                    // 人声门控：能量要达标，同时最近 N 毫秒内人声检测报过人声。
+                    // 两者都满足才认。被否决掉的"很响但不像人声"单独计数，方便调参。
+                    const bool vad_says_speech =
+                        (afe_speech_us != 0) &&
+                        (esp_timer_get_time() - afe_speech_us <
+                         static_cast<int64_t>(CONFIG_AMYAI_VAD_GATE_MS) * 1000);
+                    if (!vad_says_speech && pk > speech_pk_thresh && !speech_seen) {
+                        ++vad_reject_cnt;   // 纯响，但 VAD 说不是人声
+                    }
+#else
+                    const bool vad_says_speech = true;
+#endif
+
+#if CONFIG_AMYAI_BARGE_IN
+                    // 播放期间测"残余回声基线"：没被判成人声的块，把峰值慢慢平均进来。
+                    // 打断要求能量明显超过这个基线，避免 AEC 没消干净的回声触发打断。
+                    if (listen_paused) {
+                        if (!((pk > speech_pk_thresh) && vad_says_speech)) {
+                            echo_pk = (echo_pk > 0) ? ((echo_pk * 15 + pk) / 16) : pk;
+                        }
+                    } else {
+                        echo_pk = 0;   // 没在播就清空基线
+                    }
+#endif
+
                     if (total_chunks > 20) {
-                        if (pk > speech_pk_thresh) {
+                        // ★ 纯 VAD 判据：不再要求能量超过自适应阈值。
+                        //   能量阈值在麦克风削顶（播报时 32768）或环境骤变时会失真，
+                        //   而 VADNet 本身就是专用的人声检测，实测分得很准。
+                        //   能量只保留为诊断输出（串口照常打 MIC 峰值）。
+#if CONFIG_AMYAI_VAD_GATE
+                        // ★ 播报刚结束的 500ms 内不认人声：
+                        //   唤醒后立刻播「在的」，AEC 收敛需要时间，残留会被 VAD 当成人声；
+                        //   提示音一停就"静音 450ms → 断句"，用户的指令还没说出口就被截断
+                        //   —— 这就是"要说两次"的根因。
+                        const bool vad_settle =
+                            (esp_timer_get_time() - s_pause_end_us) < 200LL * 1000;   // 只覆盖房间混响；DMA 尾音靠播放后延时排空
+                        const bool speech_now = afe_vad_now && !vad_settle;
+#else
+                        const bool speech_now = (pk > speech_pk_thresh);   // 关了 VAD 时退回能量判据
+#endif
+                        if (speech_now) {
                             ++speech_chunks;
-                            quiet_chunks = 0;
+                            ++speech_total;      // 累计语音（不清零）：关窗门槛用
+                            // ★ 不直接清零：VAD 帧级会偶发闪一下人声，
+                            //   清零会导致"说完"永远凑不满 450ms 静音（表现为录满 6 秒上限）
+                            quiet_chunks -= 1;   // 平等权重：VAD 闪一下不至于把累积清零
+                            if (quiet_chunks < 0) {
+                                quiet_chunks = 0;
+                            }
+#if CONFIG_AMYAI_BARGE_IN
+                            // ★ 打断判定改为"VAD 连续人声帧"，见 fetch 处的 vad_run_frames
+                            //   （播报时麦克风常被喇叭打到削顶 32768，能量基线和阈值全部失真，
+                            //    原来的 pk > echo_pk*2 永远不可能满足）
+                            (void)barge_window;
+#endif
                             if (speech_chunks >= (music_window_ ? 8 : 10)) {
                                 if (!speech_seen && music_window_) {
                                     ESP_LOGI(kTag, "音乐窗口：检测到人声（峰值 %d）", pk);
@@ -501,7 +707,11 @@ void WakeWord::run()
                                     // ★ 记下人声起点：VAD 判定的这一刻往回留 300ms。
                                     //   AFE 缓冲给离线识别用，rec 原始缓冲给云端 ASR 用——
                                     //   两路都用 VAD 的精确边界，不再靠阈值猜裁剪位置。
-                                    constexpr int kPreMargin = kAfeRate * 300 / 1000;
+                                    // ★ 回看 500ms = VAD 延迟(250ms) + 抖动余量(250ms)
+                //   我们的 vad_min_speech_ms=250：VADNet 必须听到 250ms 人声才报"开始"，
+                //   这是硬延迟。回看 300ms 只剩 50ms 余量，实测会切掉第一个字
+                //   （"讲个笑话"→"个笑话"）；500ms 与主流断句方案（讯飞/ZEGO 300ms 起）一致。
+                constexpr int kPreMargin = kAfeRate * 500 / 1000;
                                     speech_start = (afe_fill > kPreMargin) ? (afe_fill - kPreMargin) : 0;
                                     speech_start_raw = (rec_fill > kPreMargin) ? (rec_fill - kPreMargin) : 0;
                                     AMYAI_DIAGI(kTag, "人声起点：AFE 第 %d 样本（%d ms），原始第 %d 样本",
@@ -521,7 +731,7 @@ void WakeWord::run()
                                 }
                             } else {
                                 speech_chunks = 0;
-                                if (pk < quiet_pk_thresh) {
+                                if (!speech_now) {      // VAD 判为静音（不再看能量）
                                     ++quiet_chunks;
                                 }
                             }
@@ -529,9 +739,14 @@ void WakeWord::run()
                     }
                 }
                 // 结束条件：确实说过话 + 静音（音乐窗口 500ms，正常 600ms）+ 最短录音；或录满上限
-                const int quiet_need = music_window_ ? 45 : 45;   // 450ms 静音即断句（原 600ms，快了 150ms）
+                const int quiet_need = music_window_ ? 45 : 45;   // 450ms 静音即断句
                 const int min_chunks = music_window_ ? 30 : 80;   // 音乐窗口至少要 300ms 人声
-                const bool vad_done = speech_seen && quiet_chunks >= quiet_need && total_chunks >= min_chunks;
+                // ★ 关窗必须"累计真实语音 ≥ 400ms"：
+                //   提示音余响只有 100~200ms，凑不够这个量，因此不会把窗口提前关掉；
+                //   而用户真正说的话（≥400ms）即使落在收敛保护期里也能正常收进来。
+                const int speech_need = 40;
+                const bool vad_done = speech_seen && speech_total >= speech_need &&
+                                      quiet_chunks >= quiet_need && total_chunks >= min_chunks;
                 const int rec_limit = music_window_ ? (kAfeRate * 5 / 2) : kRecordSamples;   // 音乐窗口最多 2.5 秒
 
                 // ★ 连续对话模式：设定时长内一直没人说话，就退出聆听、回到等唤醒词
@@ -554,6 +769,7 @@ void WakeWord::run()
                         quiet_chunks = 0;
                         total_chunks = 0;
                         speech_chunks = 0;
+                        speech_total = 0;
                         if (music_window_) {
                             static int s_idle = 0;
                             if ((++s_idle % 5) == 1) {
@@ -602,7 +818,7 @@ void WakeWord::run()
                             on_utterance_(rec + speech_start_raw, speech_len);
 #if AMYAI_DIAG_ENABLE
                             // 处理完一轮后打一次资源水位：查栈溢出 / 内存泄漏
-                            AMYAI_DIAGI(kTag, "[资源] 唤醒任务剩余栈 %u 字节 | 内部RAM %u 空闲(最大块 %u) | PSRAM %u 空闲",
+                            AMYAI_DIAGV(kTag, "[资源] 唤醒任务剩余栈 %u 字节 | 内部RAM %u 空闲(最大块 %u) | PSRAM %u 空闲",
                                         static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)),
                                         static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
                                         static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)),
@@ -714,11 +930,34 @@ void WakeWord::run()
                         }
                     }
                     if ((log_sec % 5) == 0) {
-                        AMYAI_DIAGI(kTag, "MIC 峰值=%u 均值=%u | L=%d R=%d 用%s | AFE: 结果 %d, 状态 %d",
+                        AMYAI_DIAGV(kTag, "MIC 峰值=%u 均值=%u | L=%d R=%d 用%s | AFE: 结果 %d, 状态 %d",
                                  static_cast<unsigned>(lvl_max),
                                  static_cast<unsigned>(mean),
                                  l_pk, r_pk, use_left ? "左" : "右",
                                  res_cnt, last_st);
+#if CONFIG_AMYAI_VAD_GATE
+                        AMYAI_DIAGV(kTag, "VAD 门控: 人声 %u/%u 帧 | 否决响噪 %u 次",
+                                 static_cast<unsigned>(afe_speech_cnt),
+                                 static_cast<unsigned>(afe_frame_cnt),
+                                 static_cast<unsigned>(vad_reject_cnt));
+                        afe_speech_cnt = 0;
+                        afe_frame_cnt  = 0;
+                        vad_reject_cnt = 0;
+#endif
+                        // ★ 打断/闪避的运行时状态：一次测试就能定位
+                        //   "为什么说了话却不打断"
+                        AMYAI_DIAGV(kTag, "运行态: pause=%d barge_ok=%d vad_run=%d duck=%d%%",
+                                 pause_cnt_get(),
+                                 barge_ok ? 1 : 0,
+                                 vad_run_frames,
+                                 audio_hub_duck_pct());
+#if CONFIG_AMYAI_AEC
+                        AMYAI_DIAGV(kTag, "AEC: 参考信号有效 %u/%u 帧（0 说明没在放声音）",
+                                 static_cast<unsigned>(aec_active_cnt),
+                                 static_cast<unsigned>(aec_frame_cnt));
+                        aec_active_cnt = 0;
+                        aec_frame_cnt  = 0;
+#endif
                         l_pk = 0;
                         r_pk = 0;
                     }
@@ -772,7 +1011,26 @@ void WakeWord::run()
                 }
             }
             if (filled >= need) {
-                s_afe->feed(s_afe_data, feed);
+                // 喂给 AFE：开了 AEC 时要交织"麦克风 + 喇叭参考"两路
+                if (ch >= 2) {
+#if CONFIG_AMYAI_AEC
+                    bool ref_active = false;
+                    audio_hub_ref_pull(refbuf, need, aec_delay, &ref_active);
+                    for (int i = 0; i < need; ++i) {
+                        feed[i * 2]     = mono[i];
+                        feed[i * 2 + 1] = refbuf[i];
+                    }
+                    s_afe->feed(s_afe_data, feed);
+                    ++aec_frame_cnt;
+                    if (ref_active) {
+                        ++aec_active_cnt;
+                    }
+#else
+                    s_afe->feed(s_afe_data, mono);   // 配置不一致时的兜底
+#endif
+                } else {
+                    s_afe->feed(s_afe_data, mono);
+                }
                 filled = 0;
                 ++fed_chunks;
 
@@ -780,6 +1038,47 @@ void WakeWord::run()
                 if (res != nullptr && res->ret_value != -1) {
                     ++res_cnt;
                     last_st = res->wakeup_state;
+#if CONFIG_AMYAI_VAD_GATE
+                    // 记录 WebRTC VAD 的人声判定（每帧 32ms）
+                    ++afe_frame_cnt;
+                    afe_vad_now = (res->vad_state == VAD_SPEECH);   // 瞬时状态，断句用
+                    if (res->vad_state == VAD_SPEECH) {
+                        afe_speech_us = esp_timer_get_time();
+                        ++afe_speech_cnt;
+                        // ★ 打断判定用"VAD 连续人声帧数"，不用能量：
+                        //   播报时麦克风经常被喇叭声打到削顶(32768)，能量基线和阈值全失真，
+                        //   但 VADNet 只放 TTS 时是 0 帧、用户说话时明显上升，判得很准。
+                        // ★ 播报闪避已停用（2026-11 实测）：
+                        //   它会破坏 AEC 的增益模型——音量一降，自适应滤波器就要重新收敛，
+                        //   这几十毫秒里回声漏得更多，反而让 VAD 误判人声 → 误打断。
+                        //   固定音量下 AEC 才稳定。接口保留，将来换硬件 AEC 可再启用。
+                        vad_last_speech_us = esp_timer_get_time();
+                        // 泄漏积分：有人声 +1，没声 -1，容忍字间掉音（连续判据会被抖动打断）
+                        if (vad_run_frames < 20) {
+                            ++vad_run_frames;
+                        }
+                    } else if (vad_run_frames > 0) {
+                        --vad_run_frames;
+                    }
+#endif
+#if CONFIG_AMYAI_BARGE_IN
+                    // ★ 打断：VAD 连续判为人声够久 → 停播放 + 停合成
+                    //   不用能量阈值：播报时麦克风会被喇叭声打到削顶 32768，
+                    //   能量基线和阈值全部失真（echo_pk*2 超过满量程，永远不可能满足）。
+                    //   VADNet 本身分得很准（只放 TTS 时 0 帧，用户说话时明显上升）。
+                    {
+                        const int need_frames = (CONFIG_AMYAI_BARGE_MIN_MS + 63) / 32;   // 泄漏积分阈值
+                        if (barge_ok && !barge_done && vad_run_frames >= need_frames &&
+                            esp_timer_get_time() - barge_last_us > 2000000LL) {
+                            barge_done = true;
+                            barge_last_us = esp_timer_get_time();
+                            ESP_LOGW(kTag, "★ 打断：VAD 连续 %d 帧人声（%d ms）",
+                                     vad_run_frames, vad_run_frames * 32);
+                            audio_hub_request_preempt(AUDIO_PRIO_PROMPT);   // 停播放
+                            tts_request_cancel();                            // 停合成
+                        }
+                    }
+#endif
                     // 录音期间把 AFE 处理后的音频存一份（给 MultiNet 用）
                     if (recording && pause_cnt_get() == 0 && res->data != nullptr &&
                         res->data_size > 0 && afe_pcm != nullptr) {
@@ -793,8 +1092,13 @@ void WakeWord::run()
                     if (res->wakeup_state == WAKENET_DETECTED) {
                         AMYAI_DIAGW(kTag, "AFE 检测到唤醒词！enabled_=%d", enabled_ ? 1 : 0);
                     }
+                    // ★ 网络没就绪时完全不响应唤醒：开机联网期间喊它不该有任何反应
+                    //   （否则用户喊了没回应，会以为设备坏了）
+                    if (res->wakeup_state == WAKENET_DETECTED && !ready_) {
+                        AMYAI_DIAGW(kTag, "唤醒词命中，但初始化未完成，忽略");
+                    }
                     // ★ 只要听到唤醒词就一定回应：即使正在录音/聆听中也重新开始一轮
-                    if (res->wakeup_state == WAKENET_DETECTED) {
+                    if (res->wakeup_state == WAKENET_DETECTED && ready_) {
                         if (!enabled_) {
                             ESP_LOGI(kTag, "录音中再次听到唤醒词，重新开始一轮");
                         }
@@ -817,6 +1121,7 @@ void WakeWord::run()
                         quiet_chunks = 0;
                         total_chunks = 0;
                         speech_chunks = 0;
+                        speech_total = 0;
                         follow_up_mode = true;   // 回复完之后继续聆听
                         follow_up_turns = 0;
                         ESP_LOGI(kTag, "开始录音（说完自动结束，最长 6 秒）");
@@ -835,6 +1140,7 @@ void WakeWord::run()
                 quiet_chunks = 0;
                 total_chunks = 0;
                 speech_chunks = 0;
+                speech_total = 0;
                 noise_pk = 1200;
                 enabled_ = true;            // 音乐窗口里也允许说唤醒词
                 audio_hub_set_music_volume(CONFIG_AMYAI_MUSIC_DUCK_PERCENT);
@@ -855,6 +1161,7 @@ void WakeWord::run()
                 quiet_chunks = 0;
                 total_chunks = 0;
                 speech_chunks = 0;
+                speech_total = 0;
                 noise_pk = 1200;
                 ESP_LOGI(kTag, "自动进入连续聆听，可以直接说话");
             }
@@ -897,8 +1204,13 @@ void wake_pause_listening(bool pause)
             s_pause_since_us = esp_timer_get_time();
         }
         pause_cnt_set(cur + 1);
+        AMYAI_DIAGV(kTag, "录音暂停 ON（cnt=%d，调用者=%s）", cur + 1, pcTaskGetName(nullptr));
     } else if (cur > 0) {
         pause_cnt_set(cur - 1);
+        if (cur == 1) {
+            // 播报刚结束：记下时刻，供录音侧"AEC 收敛保护期"使用
+            s_pause_end_us = esp_timer_get_time();
+        }
     }
 }
 

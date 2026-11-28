@@ -37,6 +37,10 @@ public:
     bool start(OnWake on_wake, OnUtterance on_utterance = nullptr);
 
     void set_enabled(bool en) { enabled_ = en; }
+
+    // 初始化是否完成：开机前几秒不响应唤醒词（联网中喊它也不该有反应）。
+    // 注意：联网成功或失败都要置位 —— 失败时设备仍要能唤醒并播「网络未连接」。
+    void set_ready(bool r) { ready_ = r; }
     bool enabled() const { return enabled_; }
 
     // 音乐播放窗口：开启后不需要唤醒词，直接监听短指令（判定阈值更严，避免音乐自激）
@@ -64,6 +68,7 @@ private:
     OnWake on_wake_;
     OnUtterance on_utterance_;
     bool enabled_ = true;
+    volatile bool ready_ = false;       // 默认未就绪；由 main 在联网流程结束时置 true
     bool music_window_ = false;
     bool force_follow_up_ = false;
     bool cancel_follow_up_ = false;

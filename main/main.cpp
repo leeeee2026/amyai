@@ -9,11 +9,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <string>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
 #include "freertos/task.h"
+#include "freertos/queue.h"
+#include "freertos/idf_additions.h"
 
 #include "esp_event.h"
 #include "esp_http_client.h"
@@ -69,8 +72,7 @@ constexpr const char* kTestUrl  = "http://www.baidu.com/";
 constexpr EventBits_t kGotIpBit  = BIT0;
 constexpr EventBits_t kFailedBit = BIT1;
 
-constexpr int kMaxRetry         = 8;
-constexpr int kRetryDelayMs     = 2000;
+// 重连参数已移到 WifiStation::reconnect_task（指数退避，永不放弃）
 constexpr int kConnectTimeoutMs = 30000;
 constexpr int kHttpTimeoutMs    = 8000;
 constexpr int kPsramCheckMs     = 15000;
@@ -138,10 +140,12 @@ public:
 private:
     static void on_wifi_event(void* ctx, esp_event_base_t base, int32_t id, void* data);
     static void on_ip_event(void* ctx, esp_event_base_t base, int32_t id, void* data);
+    static void reconnect_task(void* ctx);      // 断线守护：指数退避重连，永不放弃
 
     esp_netif_t* netif_    = nullptr;
     EventGroupHandle_t ev_ = nullptr;
-    bool connected_        = false;
+    TaskHandle_t sup_      = nullptr;
+    volatile bool connected_ = false;
     bool has_config_       = false;
     int retry_             = 0;
 };
@@ -193,6 +197,44 @@ void WifiStation::start()
 
     // 关闭省电模式，降低延迟
     esp_wifi_set_ps(WIFI_PS_NONE);
+
+    // ★ 断线守护任务：一次创建，长期运行。
+    //   设备放在客厅，路由器重启/信号抖动很常见，必须能自己缓过来。
+    if (sup_ == nullptr) {
+        xTaskCreate(reconnect_task, "wifi_sup", 3072, this, 3, &sup_);
+    }
+}
+
+// 指数退避重连：2s → 4s → 8s → 16s → 30s → 60s（封顶），永不放弃
+void WifiStation::reconnect_task(void* ctx)
+{
+    auto* self = static_cast<WifiStation*>(ctx);
+    int attempt = 0;
+    vTaskDelay(pdMS_TO_TICKS(1000));       // 等首次连接流程走完再开始监视
+    while (true) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        if (self->connected_) {
+            attempt = 0;
+            continue;
+        }
+        if (!self->has_config_) {
+            continue;                       // 还没配网，由配网流程负责
+        }
+        int delay_s = 2 << (attempt < 5 ? attempt : 5);   // 2/4/8/16/32/64
+        if (delay_s > 60) {
+            delay_s = 60;
+        }
+        ++attempt;
+        ESP_LOGW(kTag, "Wi-Fi 未连接，%d 秒后第 %d 次重连", delay_s, attempt);
+        vTaskDelay(pdMS_TO_TICKS(delay_s * 1000));
+        if (self->connected_) {
+            attempt = 0;
+            continue;
+        }
+        // 有的失败状态必须先断开再连，否则一直返回 ESP_ERR_WIFI_STATE
+        esp_wifi_disconnect();
+        esp_wifi_connect();
+    }
 }
 
 esp_err_t WifiStation::connect(const char* ssid, const char* password)
@@ -242,15 +284,8 @@ void WifiStation::on_wifi_event(void* ctx, esp_event_base_t /*base*/, int32_t id
         }
         const auto* evt = static_cast<const wifi_event_sta_disconnected_t*>(data);
         ESP_LOGW(kTag, "连接断开，原因码=%d (%s)", evt->reason, reason_name(evt->reason));
-        if (self->retry_ < kMaxRetry) {
-            self->retry_++;
-            ESP_LOGW(kTag, "第 %d/%d 次重连...", self->retry_, kMaxRetry);
-            vTaskDelay(pdMS_TO_TICKS(kRetryDelayMs));
-            esp_wifi_connect();
-        } else {
-            ESP_LOGE(kTag, "重连 %d 次仍失败，停止重试", kMaxRetry);
-            xEventGroupSetBits(self->ev_, kFailedBit);
-        }
+        // ★ 不在事件回调里重连（这里阻塞会卡住 WiFi 事件任务）。
+        //   交给守护任务做指数退避重连，永不放弃。
     }
 }
 
@@ -307,8 +342,12 @@ void WifiStation::scan_nearby()
         return;
     }
 
+    // ★ 放 PSRAM：扫描记录可能几十 KB，别占内部 RAM
     auto* records = static_cast<wifi_ap_record_t*>(
-        std::calloc(ap_num, sizeof(wifi_ap_record_t)));
+        heap_caps_calloc(ap_num, sizeof(wifi_ap_record_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (records == nullptr) {
+        records = static_cast<wifi_ap_record_t*>(std::calloc(ap_num, sizeof(wifi_ap_record_t)));
+    }
     if (records == nullptr) {
         ESP_LOGE(kTag, "内存不足");
         return;
@@ -584,6 +623,71 @@ bool validate_command(const std::string& text)
 }  // namespace
 
 // ---------------------------------------------------------------------------
+// 对话流水线任务
+//
+// 唤醒任务录完一段话后，把 PCM 拷一份投递到这里的队列，立刻回去继续读麦克风。
+// 这样播报期间音频循环不停 —— AEC / VAD 照常运行，才能检测"打断"。
+// ---------------------------------------------------------------------------
+namespace {
+
+std::function<void(const int16_t*, size_t)> g_pipeline;   // 真正的对话逻辑（在 app_main 里赋值）
+
+struct ConvJob {
+    int16_t* pcm;      // PSRAM 里的一份录音
+    size_t   n;        // 采样点数
+};
+QueueHandle_t s_conv_q = nullptr;
+
+void conv_task(void*)
+{
+    ConvJob job{};
+    while (true) {
+        if (xQueueReceive(s_conv_q, &job, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+        if (job.pcm != nullptr) {
+            if (g_pipeline) {
+                g_pipeline(job.pcm, job.n);
+            }
+            free(job.pcm);
+            job.pcm = nullptr;
+        }
+    }
+}
+
+// 唤醒任务调用：拷贝录音 + 投递，立刻返回
+void conv_submit(const int16_t* pcm, size_t samples)
+{
+    if (pcm == nullptr || samples == 0 || s_conv_q == nullptr) {
+        return;
+    }
+    // 上一段还在处理就不排队了（用户又说了新的也没意义，还会堆积内存）
+    if (uxQueueMessagesWaiting(s_conv_q) >= 1) {
+        ESP_LOGW("amyai", "上一段还在处理，丢弃本次录音");
+        return;
+    }
+    int16_t* buf = static_cast<int16_t*>(
+        heap_caps_malloc(samples * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (buf == nullptr) {
+        buf = static_cast<int16_t*>(malloc(samples * sizeof(int16_t)));
+    }
+    if (buf == nullptr) {
+        ESP_LOGE("amyai", "录音拷贝失败（%u 样本）", static_cast<unsigned>(samples));
+        return;
+    }
+    memcpy(buf, pcm, samples * sizeof(int16_t));
+    ConvJob job{buf, samples};
+    if (xQueueSend(s_conv_q, &job, 0) != pdTRUE) {
+        free(buf);
+    } else {
+        ESP_LOGI("amyai", "录音已投递给对话任务（%u 样本），唤醒任务继续聆听",
+                 static_cast<unsigned>(samples));
+    }
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
 extern "C" void app_main(void)
 {
     ESP_LOGI(kTag, "================ amyai 启动 ================");
@@ -680,14 +784,40 @@ extern "C" void app_main(void)
 
 #endif
 
+    // ★ 对话流水线（ASR→大模型→TTS）放到独立任务里跑。
+    //   原因：以前它在唤醒任务的录音回调里同步执行，播报几秒期间音频循环完全停摆，
+    //   麦克风没人读、AFE 不跑 —— 所以"打断"根本无从检测。
+    //   现在唤醒任务只负责"拷贝这段录音 + 投递"，立刻回去继续听。
+    //   （g_pipeline / s_conv_q 定义在文件作用域，见下方 conv_task）
+
+    // 对话任务：栈放 PSRAM（要跑 TLS/JSON，但它是后台活，不能挤占内部 RAM）
+    s_conv_q = xQueueCreate(2, sizeof(ConvJob));
+    if (s_conv_q == nullptr) {
+        ESP_LOGE(kTag, "对话任务队列创建失败");
+    } else if (xTaskCreateWithCaps(conv_task, "conv", 16 * 1024, nullptr, 4, nullptr,
+                                   MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        ESP_LOGE(kTag, "对话任务创建失败");
+    } else {
+        ESP_LOGI(kTag, "对话任务已启动（录音与识别解耦，播报期间仍可监听）");
+    }
+
     static WakeWord wake;
-    const bool wake_ok = wake.start(
-        [&] {
-            ESP_LOGI(kTag, ">>> 唤醒成功，正在录音…");
-            g_from_wake = true;     // 标记：这一轮是用户主动唤醒的，不是音乐窗口自动监听
-            llm_reset_history();    // 新的一段会话，清空对话上下文
+
+    // ★ 开机 2 秒后就允许唤醒，不等网络流程（Wi-Fi 关联失败 + 联网检测可能拖到十几秒）。
+    //   没网时唤醒走离线分支：播固件内置的「网络未连接」，本地命令词仍然可用，
+    //   比"喊了没反应"好得多。
+    static int64_t s_ready_delay_ms = 2000;
+    xTaskCreate(
+        [](void* arg) {
+            vTaskDelay(pdMS_TO_TICKS(*static_cast<int64_t*>(arg)));
+            wake.set_ready(true);
+            ESP_LOGI(kTag, "开机初始化完成，唤醒已启用（不依赖网络）");
+            vTaskDelete(nullptr);
         },
-        [&](const int16_t* pcm, size_t samples) {
+        "boot_ready", 2560, &s_ready_delay_ms, 3, nullptr);
+
+    // 流水线本体（在独立任务里执行，唤醒任务不再被它阻塞）
+    g_pipeline = [&](const int16_t* pcm, size_t samples) {
             // 0. 网络没就绪时，仍然给离线命令词一个机会（这正是本地识别最大的价值）
             if (!g_net_ready) {
                 std::string local_cmd;
@@ -709,7 +839,6 @@ extern "C" void app_main(void)
             // ★ 1. 本地命令词快路径：不联网、不花调用费、约 200~400ms
             //   音乐播放中不走这条（避免和"停音乐/换歌"混淆，那条仍交给云端）
             //   喂给 MultiNet 的是 AFE 处理后的音频（降噪+增益），不是原始录音
-            bool local_acked = false;
             if (!music_is_playing()) {
                 size_t afe_len = 0;
                 const int16_t* afe_pcm = wake_afe_pcm(&afe_len);
@@ -738,9 +867,9 @@ extern "C" void app_main(void)
                     }
                     return;                              // 不再走云端
                 }
-                // 本地没命中：先回「好的」，然后照常走云端（延迟 500ms 播）
-                local_play_ack();
-                local_acked = true;
+                // 本地没命中：直接走云端，不再先播「好的」
+                // （用户要求去掉这个无条件抢话；而且它紧跟在唤醒提示音后面，
+                //   AEC 还没收敛，容易把自己的播报声当成用户说话）
             }
 
             // 2. 语音 -> 文字（云端）
@@ -749,7 +878,41 @@ extern "C" void app_main(void)
             const int64_t t_asr = (esp_timer_get_time() - t_cb0) / 1000;
             if (text.empty()) {
                 ESP_LOGE(kTag, "语音识别失败");
+                // ★ 必须给用户明确反馈：网络不通时云端 ASR 会失败，
+                //   以前什么都不播，用户以为设备坏了。
+                //   这里用固件内置的本地提示音（不依赖网络）。
+                local_play_no_net();
                 wake.cancel_follow_up();   // 别疯狂重录
+                return;
+            }
+            // ★ 过滤"没有实际内容"的识别结果（"#"、标点、单个符号）
+            //   环境噪声触发的误录音会得到这类结果，送去大模型只会得到莫名其妙的回复
+            {
+                bool has_content = false;
+                for (unsigned char c : text) {
+                    if (c >= 0x80) {          // 任何 UTF-8 多字节（中文）都算有内容
+                        has_content = true;
+                        break;
+                    }
+                    if (c > 0x20 && c < 0x7F && c != '#' && c != '.' && c != ',' && c != '!' &&
+                        c != '?' && c != '-' && c != '~') {
+                        has_content = true;
+                        break;
+                    }
+                }
+                if (!has_content) {
+                    ESP_LOGW(kTag, "识别结果无实际内容（\"%s\"），当作噪声丢弃", text.c_str());
+                    wake.cancel_follow_up();
+                    return;
+                }
+            }
+            // ★ 自回声拦截（决策域兜底）：ASR 结果和刚播报的内容高度相似，
+            //   说明录到的是设备自己的声音。AEC 是"尽力而为"的信号域消除，
+            //   消不干净时会形成"自己跟自己聊天"的死循环；这一层保证
+            //   即使 AEC 漏了，回声也不会进大模型。
+            if (tts_is_self_echo(text.c_str())) {
+                AMYAI_DIAGW(kTag, "判定为自身回声，丢弃：「%s」", text.c_str());
+                wake.cancel_follow_up();
                 return;
             }
             ESP_LOGI(kTag, "你说: \"%s\"", text.c_str());
@@ -803,11 +966,8 @@ extern "C" void app_main(void)
                 return;
             }
 
-            // 2.5 老的"控制类秒回"只在没走过本地快路径时才需要（音乐窗口等场景）
-            if (!local_acked && local_is_control(text)) {
-                ESP_LOGI(kTag, "本地命中控制类关键词，先播「好的」");
-                local_play_ack();
-            }
+            // 2.5 「控制类秒回」已按要求去掉：不再预先播「好的」，
+            //     等大模型流式回复直接开口（少一次无谓的抢话和 AEC 干扰）
 
             // 3. 文字 -> 带意图的 JSON（★ 流式：边生成边播报 reply）
             const int64_t t_llm0 = esp_timer_get_time();
@@ -961,6 +1121,17 @@ extern "C" void app_main(void)
             cJSON_Delete(root);
             // 等流式播报播完，再回去继续聆听
             reply_player_wait_done(20000);
+    };
+
+    // ★ 唤醒任务只做"拷贝 + 投递"，立刻回去继续读麦克风
+    const bool wake_ok = wake.start(
+        [&] {
+            ESP_LOGI(kTag, ">>> 唤醒成功，正在录音…");
+            g_from_wake = true;     // 标记：这一轮是用户主动唤醒的，不是音乐窗口自动监听
+            llm_reset_history();    // 新的一段会话，清空对话上下文
+        },
+        [](const int16_t* pcm, size_t samples) {
+            conv_submit(pcm, samples);
         });
     // ★ 离线命令词识别（MultiNet）：放到独立任务里延迟初始化。
     //   原因：MultiNet 加载模型要 1.5~2 秒，如果放在唤醒监听启动的同一个上下文里跑，
@@ -1004,6 +1175,7 @@ extern "C" void app_main(void)
         ESP_LOGW(kTag, "尚未配置 Wi-Fi 名称，先扫描一下附近有什么网络");
         sta.start();
         sta.scan_nearby();
+        wake.set_ready(true);   // 没配网也要能唤醒：走配网/提示音流程
         return;
     }
 
@@ -1014,6 +1186,7 @@ extern "C" void app_main(void)
     if (!sta.connected()) {
         if (sta.connect(ssid.c_str(), password.c_str()) != ESP_OK) {
             ESP_LOGE(kTag, "发起连接失败");
+            wake.set_ready(true);   // 联网失败也要能唤醒：会播本地「网络未连接」
             return;
         }
 
@@ -1021,14 +1194,19 @@ extern "C" void app_main(void)
             ESP_LOGE(kTag, "连接超时：%d 秒内没拿到 IP", kConnectTimeoutMs / 1000);
             ESP_LOGW(kTag, "下面扫描一下 2.4GHz 频段实际能看到哪些网络，用于核对 SSID：");
             sta.scan_nearby();
+            // 联网失败也要能唤醒：会播本地「网络未连接」，并支持离线命令词
+            wake.set_ready(true);
             return;
         }
     }
 
     sta.log_link_info();
-    check_internet();
-    g_net_ready = true;   // 到这里才算真正可用了，之前唤醒会提示"网络未就绪"
-    ESP_LOGI(kTag, "======== 网络就绪，可以开始语音交互 ========");
+    // ★ 用 check_internet() 的真实结果判断"能不能用云端"：
+    //   实测出现过"DNS 通、HTTP 不通"（路由器有网但是被挡/外网断），
+    //   以前无条件置 true，结果设备以为在线 → 走云端 → 全部失败 → 静默无反应。
+    g_net_ready = check_internet();
+    wake.set_ready(true);   // 唤醒能力不依赖网络：没网时会播本地「网络未连接」
+    ESP_LOGI(kTag, "======== 开机流程完成，外网可用=%d ========", g_net_ready ? 1 : 0);
 
     // ================= 阶段 2：AP 常开（手机随时可扫码进入配置页）=================
     {

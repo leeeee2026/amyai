@@ -35,7 +35,10 @@ constexpr const char* kUrl = "https://open.bigmodel.cn/api/paas/v4/audio/transcr
 constexpr const char* kModel = "glm-asr-2512";
 constexpr const char* kBoundary = "----amyaiBoundary7d3f9a";
 
-constexpr int kTimeoutMs = 30000;
+// ★ 强网优先：家用 Wi-Fi 下 ASR 正常 0.3~0.5 秒就返回，6 秒足够。
+//   超时设 30 秒的代价是：碰到"服务器已断开的旧 keep-alive 连接"要干等 30 秒，
+//   用户感知就是"说完半天没反应"。6 秒快速失败 → 重建连接重试（约 0.5 秒）。
+constexpr int kTimeoutMs = 2000;
 
 // ★ 复用 TLS 连接：ASR 每次都要握手的话白白多花 400~600ms
 esp_http_client_handle_t s_asr_cli = nullptr;
