@@ -5,4 +5,5 @@ idf_component_register(SRCS "main.cpp" "llm_client.cpp" "wake_word.cpp" "asr_cli
                                 esp_http_client esp_http_server lwip cjson mbedtls
                                 esp_psram esp_driver_i2s esp_driver_i2c esp_driver_gpio
                                 esp_driver_uart driver
+                                esp_codec_dev
                                 esp-sr)

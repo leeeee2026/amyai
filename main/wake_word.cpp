@@ -17,6 +17,10 @@
 
 #include "driver/i2c_master.h"
 #include "driver/i2s_std.h"
+#include "esp_codec_dev.h"
+#include "esp_codec_dev_defaults.h"
+#include "esp_codec_dev_types.h"
+#include "es8311_codec.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -66,6 +70,7 @@ size_t s_afe_pcm_start = 0;           // 人声起点（样本下标）：VAD �
 i2s_chan_handle_t s_rx = nullptr;
 i2c_master_bus_handle_t s_bus = nullptr;
 i2c_master_dev_handle_t s_xl = nullptr;   // XL9555 @0x20，控制功放
+const audio_codec_if_t* s_codec = nullptr;   // ES8311（0x18/0x30）
 const esp_afe_sr_iface_t* s_afe = nullptr;
 esp_afe_sr_data_t* s_afe_data = nullptr;
 srmodel_list_t* s_models = nullptr;
@@ -136,10 +141,10 @@ esp_err_t init_i2s()
 void pa_set(bool on);   // 前向声明（定义在后面）
 
 // ---------------------------------------------------------------- 初始化
-// 这块板子（DNESP32S3B）没有 ES8311 之类的音频 codec 芯片：
-//   功放 NS4168 直接吃 I2S 数字输入；
-//   麦克风 MSM261S4030H0R 是数字 I2S 麦克风，直接输出到 I2S DIN。
-// 所以这里只需要把 I2C 总线起起来，给 XL9555（功放使能 SPK_CTRL）用。
+// ★ 这块板子上有 ES8311 codec（I2C 地址 0x18，8 位写法 0x30）。
+//   麦克风（模拟）→ ES8311 ADC → I2S DIN；I2S DOUT → ES8311 DAC → 功放。
+//   注意：ES8311 的寄存器是易失的，每次上电都必须重新初始化，
+//   否则麦克风没有数据（DIN 全 0）、喇叭只有"啪"的一声。
 esp_err_t init_codec()
 {
     i2c_master_bus_config_t bus_cfg = {};
@@ -163,9 +168,70 @@ esp_err_t init_codec()
         s_xl = nullptr;
     }
 
+    // ---- ES8311 codec 初始化（关键：必须在每次上电后执行）----
+    audio_codec_i2c_cfg_t i2c_cfg = {};
+    i2c_cfg.addr = ES8311_CODEC_DEFAULT_ADDR;   // 0x30（8 位）= 0x18（7 位）
+    i2c_cfg.bus_handle = s_bus;
+
+    const audio_codec_ctrl_if_t* ctrl = audio_codec_new_i2c_ctrl(&i2c_cfg);
+    if (ctrl == nullptr) {
+        ESP_LOGE(kTag, "codec 控制接口创建失败");
+        return ESP_FAIL;
+    }
+    const audio_codec_gpio_if_t* gpio = audio_codec_new_gpio();
+    if (gpio == nullptr) {
+        ESP_LOGE(kTag, "codec GPIO 接口创建失败");
+        return ESP_FAIL;
+    }
+
+    es8311_codec_cfg_t cc = {};
+    cc.ctrl_if = ctrl;
+    cc.gpio_if = gpio;
+    cc.codec_mode = ESP_CODEC_DEV_WORK_MODE_BOTH;   // 麦克风 + 喇叭都要
+    cc.pa_pin = -1;                                  // 功放由 XL9555 控制，不用 codec 的 PA 脚
+    cc.master_mode = false;                          // ESP32 是 I2S master
+    cc.use_mclk = (CONFIG_AMYAI_I2S_MCLK >= 0);
+    cc.digital_mic = false;                          // 板上是模拟麦
+    cc.mclk_div = 256;
+    cc.hw_gain.pa_voltage = 5.0;
+    cc.hw_gain.codec_dac_voltage = 3.3;
+
+    const audio_codec_if_t* codec_if = es8311_codec_new(&cc);
+    if (codec_if == nullptr) {
+        ESP_LOGE(kTag, "es8311_codec_new 失败");
+        return ESP_FAIL;
+    }
+    if (codec_if->open(codec_if, &cc, sizeof(cc)) != ESP_CODEC_DEV_OK) {
+        ESP_LOGE(kTag, "ES8311 打开失败");
+        return ESP_FAIL;
+    }
+
+    esp_codec_dev_sample_info_t fs = {};
+    fs.bits_per_sample = 16;
+    fs.channel = 1;
+    fs.sample_rate = kHwRate;
+    fs.mclk_multiple = 256;
+    if (codec_if->set_fs != nullptr && codec_if->set_fs(codec_if, &fs) != ESP_CODEC_DEV_OK) {
+        ESP_LOGW(kTag, "ES8311 set_fs 返回非 0");
+    }
+    if (codec_if->set_mic_gain != nullptr) {
+        // 36dB：42dB 近距会削顶，24dB 以下远距离太轻（实测值）
+        codec_if->set_mic_gain(codec_if, 36.0f);
+    }
+    if (codec_if->enable != nullptr) {
+        codec_if->enable(codec_if, true);
+    }
+    if (codec_if->set_vol != nullptr) {
+        codec_if->set_vol(codec_if, -6.0f);   // DAC 留 6dB 余量，音量统一由 audio_hub 数字调节
+    }
+    if (codec_if->mute != nullptr) {
+        codec_if->mute(codec_if, false);
+    }
+    s_codec = codec_if;
+
     // 先把功放关掉，避免上电爆音
     pa_set(false);
-    ESP_LOGI(kTag, "音频硬件就绪（NS4168 功放 + 数字麦克风，无 codec 芯片）");
+    ESP_LOGI(kTag, "ES8311 就绪（模拟麦 + DAC，麦克风增益 36dB）");
     return ESP_OK;
 }
 
