@@ -158,8 +158,8 @@ body::before{content:"";position:fixed;inset:0;pointer-events:none;
 .otarow{display:flex;justify-content:space-between;align-items:center;font-size:13.5px;margin-bottom:9px}
 .otarow>span{color:#8B96AB}
 .otarow>b{color:#E6EDF7;font-weight:600;font-variant-numeric:tabular-nums}
-.otabtns{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-top:12px}
-.otabtns .btn{width:100%;min-width:0;height:44px;font-size:14px;padding:0 2px;white-space:nowrap;letter-spacing:0}
+.otabtns{display:flex;flex-wrap:wrap;gap:10px;margin-top:12px}
+.otabtns .btn{flex:1 1 30%;min-width:92px;width:auto;height:44px;font-size:14px;padding:0 4px;white-space:nowrap;letter-spacing:0}
 .otabtns .btn[disabled]{opacity:.38;cursor:not-allowed}
 
 /* 扫描结果列表 */
