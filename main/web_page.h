@@ -465,9 +465,18 @@ function otaButton(st,p,label){
   b.disabled=(st===1||st===4||st===2||st===5);
 }
 function otaRender(s){
-  // 设备重启前标记过 -> 现在又能连上了，说明新固件已经起来，直接刷新页面显示新版本
-  if(otaRebooting){ location.reload(); return; }
   s=s||{}; OTALAST=s;
+  if(otaRebooting){
+    // 设备回来了：说明新固件已经起来。不刷新页面，直接把版本号更新掉并提示成功。
+    $('otaCur').textContent=s.current||'-';
+    $('otaLatest').textContent=s.current||'-';
+    $('otaBarWrap').classList.remove('on');
+    $('otaMsg').textContent='升级完成，当前版本 '+(s.current||'');
+    otaButton(2,100,'已是最新');
+    otaRebooting=false;
+    if(OTAT){ clearInterval(OTAT); OTAT=null; }
+    return;
+  }
   $('otaCur').textContent=s.current||'-';
   $('otaLatest').textContent=s.latest||'-';
   var st=s.state|0,p=s.progress|0;
@@ -476,7 +485,8 @@ function otaRender(s){
   $('otaBar').style.width=(downloading?p:(st===5?100:0))+'%';
   if(st===5){
     otaRebooting=true;
-    $('otaMsg').textContent='升级完成，设备正在重启…页面会自动刷新';
+    $('otaMsg').textContent='升级成功，设备正在重启，请稍候…';
+    otaButton(5,100,'升级中');
     return;
   }
   if(st===4){ otaButton(st,p,'更新中 '+p+'%'); }
@@ -492,11 +502,11 @@ function otaRender(s){
 }
 function otaPoll(){
   fetch('/ota/status').then(function(r){return r.json()}).then(otaRender).catch(function(){
-    // 连不上：多半是升级后正在重启，切到"等待恢复"状态，下轮成功就自动刷新
-    if(!otaRebooting){
-      otaRebooting=true;
-      $('otaMsg').textContent='设备正在重启，页面会自动刷新…';
-    }
+    // 连不上：多半是升级后正在重启。只提示，不刷新页面。
+    $('otaMsg').textContent=otaRebooting
+      ? '等待设备重启…'
+      : '设备离线，等待重启…';
+    if(!otaRebooting){ otaRebooting=true; }
   });
 }
 function otaCheck(){
