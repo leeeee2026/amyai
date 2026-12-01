@@ -54,7 +54,9 @@ reply 里不要出现英文单引号或双引号，需要引号时用中文「�
 闲聊问答 -> {"reply":"...","intent":"chat"}（不超过25字，口语，不反问）
 讲笑话/讲故事/介绍 -> {"reply":"...","intent":"chat"}（不超过80字，讲完就停，不要展开）
 问你能做什么 -> {"reply":"...","intent":"intro"}（不超过60字）
-用户明确要音乐/歌/曲时才用（没提音乐的一律 chat/unknown） -> {"reply":"","intent":"music","action":"play|stop|next","query":"..."}（music 的 reply 必须为空字符串，直接执行不播报）
+用户明确要音乐/歌/曲时才用（没提音乐的一律 chat/unknown） -> {"reply":"","intent":"music","action":"play|stop|next","query":"...","query_py":"..."}（music 的 reply 必须为空字符串，直接执行不播报）
+  ★ query_py 是 query 的拼音：小写、不带声调、音节空格分隔（如 query="雨声" -> query_py="yu sheng"）。
+    用户说的是哪种声音，就给出那个词的拼音；拿不准时按同音给拼音，设备会按拼音模糊匹配。
 不懂/无关 -> {"reply":"...","intent":"unknown"}
 用户让退出/退下/没事了/不用了 -> {"reply":"","intent":"sleep"}（回复由系统固定播报，reply 必须为空）
 

@@ -17,6 +17,11 @@ const int16_t* wake_afe_pcm(size_t* samples);
 // 提示音播放期间暂停/恢复录音（防止喇叭播报被麦克风录进去干扰下一句）
 void wake_pause_listening(bool pause);
 
+// 最近这段录音是否来自"播放窗口"（音乐/TTS 正在播时录到的）。
+// 是的话 main 只做本地播放指令匹配（停/换/音量），绝不送云端——
+// 否则放带歌词的歌或 TTS 自己的回声会被转成文字，造成误判和自问自答。
+bool wake_last_utterance_from_playback();
+
 // 离线唤醒词（esp-sr WakeNet）+ 唤醒后录音
 //
 // 用法：
@@ -32,9 +37,16 @@ public:
     using OnWake = std::function<void()>;
     // 录音完成回调：16kHz / 16bit / 单声道 PCM
     using OnUtterance = std::function<void(const int16_t*, size_t)>;
+    // 播放窗口里的指令回调（音乐/TTS 正在播时录到的话）。
+    // 直接在唤醒任务里同步执行，不进对话队列——
+    // 因为播报时对话任务正忙着跑 TTS，进队列会被当成"上一段还在处理"丢掉。
+    using OnPlaybackCmd = std::function<void(const int16_t*, size_t)>;
 
     // 返回 false 表示配置不全或初始化失败（会在串口说明原因）
     bool start(OnWake on_wake, OnUtterance on_utterance = nullptr);
+
+    // 注册"播放窗口指令"回调（停/换/音量）。必须在 start() 之后、开始播放之前注册。
+    void set_playback_cmd(OnPlaybackCmd cb) { on_playback_cmd_ = std::move(cb); }
 
     void set_enabled(bool en) { enabled_ = en; }
 
@@ -67,6 +79,7 @@ private:
 
     OnWake on_wake_;
     OnUtterance on_utterance_;
+    OnPlaybackCmd on_playback_cmd_;
     bool enabled_ = true;
     volatile bool ready_ = false;       // 默认未就绪；由 main 在联网流程结束时置 true
     bool music_window_ = false;

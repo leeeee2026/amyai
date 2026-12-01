@@ -178,15 +178,15 @@ void write_resampled(const int16_t* pcm, size_t count, int src_rate, float* phas
 }  // namespace
 
 // 保活任务：这块板子是全双工 I2S（TX 做 master，RX 做 slave），
-// **BCLK/LRCLK 只在 TX 有数据时才会输出**。TX 一停，数字麦克风就没了时钟，
+// **BCLK/LRCLK 只在 TX 有数据时才会输出**。TX 一停，麦克风/codec 就没了时钟，
 // 采到的全是 0 —— 表现就是"麦克风断流"。
 // 所以空闲时必须持续喂静音，让时钟连轴转（阻塞写，由驱动按采样率自然限速）。
 static void keepalive_task(void*)
 {
-    static int16_t sil[256 * 2] = {};   // 256 帧立体声静音（约 5.8ms）
+    static int16_t sil[256 * 2] = {};   // 256 帧立体声静音（16k 下约 16ms）
     static int quiet_rounds = 0;
     // 诊断：统计保活写入次数，用来判断 I2S TX 时钟是否真的在跑
-    // （TX 不跑 -> 数字麦克风没时钟 -> 采到的全是 0）
+    // （TX 不跑 -> 麦克风没时钟 -> 采到的全是 0）
     uint32_t ok_cnt = 0;
     uint32_t fail_cnt = 0;
     uint32_t last_log_ms = 0;

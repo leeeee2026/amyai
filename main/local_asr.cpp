@@ -24,6 +24,8 @@
 #include "esp_mn_iface.h"
 #include "esp_mn_models.h"
 #include "esp_mn_speech_commands.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "model_path.h"
 
 // 词表由 tools/gen_local_asr.py 从 docs/离线命令词表.md 生成，不要手改
@@ -41,6 +43,32 @@ const esp_mn_iface_t* s_mn = nullptr;
 model_iface_data_t* s_data = nullptr;
 int s_chunk = 0;
 bool s_ready = false;
+
+// ★ MultiNet 不是线程安全的：
+//   对话任务（流水线）和唤醒任务（播放窗口的"停/换"指令）都会调 local_asr_recognize，
+//   并发进入会在 model_detect 里踩空指针（实测 LoadProhibited 崩溃 + 重启）。
+//   所有识别串行化，拿不到锁就放弃这次（宁可漏一次，也不能崩）。
+SemaphoreHandle_t s_lock = nullptr;
+
+struct MnLock {
+    bool held = false;
+    MnLock()
+    {
+        if (s_lock == nullptr) {
+            s_lock = xSemaphoreCreateMutex();
+        }
+        if (s_lock != nullptr) {
+            held = (xSemaphoreTake(s_lock, pdMS_TO_TICKS(3000)) == pdTRUE);
+        }
+    }
+    ~MnLock()
+    {
+        if (held && s_lock != nullptr) {
+            xSemaphoreGive(s_lock);
+        }
+    }
+    bool ok() const { return held; }
+};
 
 // 按指令 ID 找词条（同一 ID 可能有多条同义词，取第一条即可）
 const LocalCmdEntry* find_entry(int id)
@@ -130,10 +158,20 @@ bool local_asr_init()
     return s_ready;
 }
 
-bool local_asr_recognize(const int16_t* pcm, size_t samples, std::string* out_cmd)
+bool local_asr_recognize(const int16_t* pcm, size_t samples, std::string* out_cmd, float min_prob)
 {
     if (!s_ready || pcm == nullptr || samples == 0) {
         return false;
+    }
+    // ★ 串行化：MultiNet 同一时刻只能被一个任务调用（见 s_lock 的说明）
+    MnLock lock;
+    if (!lock.ok()) {
+        ESP_LOGW(kTag, "MultiNet 忙，跳过本次识别");
+        return false;
+    }
+    // 本次识别的概率门槛（播放窗口放宽到 0.33，普通对话 0.40）
+    if (s_mn->set_det_threshold != nullptr) {
+        s_mn->set_det_threshold(s_data, min_prob);
     }
 
     // 兜底裁剪：正常情况下 wake_afe_pcm() 已经对齐到人声起点，这里基本是空操作；

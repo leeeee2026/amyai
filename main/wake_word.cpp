@@ -1,11 +1,13 @@
-// 离线唤醒词：数字 I2S 麦克风(44.1kHz) -> 降采样到 16kHz -> esp-sr AFE + WakeNet
+// 离线唤醒词：I2S 麦克风(16kHz) -> esp-sr AFE + WakeNet
 //
-// 2026-11-25 实测确定的硬件事实（正点原子 DNESP32S3B）：
-//   I2C:  SDA=IO48  SCL=IO45   XL9555(0x20) 控制功放使能
+// 硬件事实（正点原子 DNESP32S3B，2026-12-01 校正）：
+//   I2C:  SDA=IO48  SCL=IO45   XL9555(0x20) 控制功放使能；ES8311(0x18) 是音频 codec
 //   I2S:  BCLK=IO21  WS=IO13  DIN=IO47  DOUT=IO14  MCLK 不用
-//   采样率: 44.1kHz（其他采样率 codec 不出数据）
-//   关键: I2S 必须同时创建 TX 和 RX 通道，否则时钟不跑、麦克风无数据
-//   麦克风: MSM261S4030H0R 数字 I2S 麦克风（数据在右声道）
+//   采样率: 16kHz。ES8311 支持 8k~48k，早期用的 44.1kHz 是误解（不是硬件限制），
+//           16k 时麦克风不需要任何重采样，CPU 最省。
+//   关键: I2S 必须同时创建 TX 和 RX 通道，否则时钟不跑、codec/麦克风无数据
+//   音频路径: 模拟麦 -> ES8311 ADC -> I2S DIN；I2S DOUT -> ES8311 DAC -> NS4168 功放
+//   ⚠️ ES8311 的寄存器是易失的，每次上电都必须重新初始化（见 init_codec）
 
 #include "diag.h"
 #include "wake_word.h"
@@ -74,6 +76,9 @@ const audio_codec_if_t* s_codec = nullptr;   // ES8311（0x18/0x30）
 // 诊断计数器：播放期间 VAD 判"人声"的帧数 / 总帧数
 volatile uint32_t s_diag_vad_speech = 0;
 volatile uint32_t s_diag_vad_total = 0;
+// 这段录音是不是"播放窗口"里录的（音乐/TTS 播放中）。
+// main 据此决定：只做本地播放指令匹配，绝不送云端。
+volatile bool s_utt_from_playback = false;
 const esp_afe_sr_iface_t* s_afe = nullptr;
 esp_afe_sr_data_t* s_afe_data = nullptr;
 srmodel_list_t* s_models = nullptr;
@@ -131,6 +136,24 @@ esp_err_t init_i2s()
         ESP_LOGE(kTag, "i2s 通道初始化失败");
         return ESP_FAIL;
     }
+
+    // ★ 先把静音预装进 TX DMA（在 enable 之前）。
+    //   不预装的话，通道刚使能时 DMA 是空的：i2s_channel_write 一直等不到空间，
+    //   开机后约 5 秒内保活写入全部 ESP_ERR_TIMEOUT（实测 29 次、每次 ~160ms）。
+    //   这段时间 BCLK 不输出 → 麦克风没有时钟 → 采到全 0，
+    //   表现就是"刚开机那几秒叫不醒"。
+    {
+        static uint8_t s_silence[8192] = {};   // 8KB ≈ 4 个 DMA 描述符
+        size_t preloaded = 0;
+        const esp_err_t pre = i2s_channel_preload_data(s_tx, s_silence, sizeof(s_silence), &preloaded);
+        if (pre != ESP_OK) {
+            ESP_LOGW(kTag, "TX DMA 预装静音失败: %s", esp_err_to_name(pre));
+        } else {
+            ESP_LOGI(kTag, "TX DMA 预装静音 %u 字节（让 BCLK 立刻跑起来）",
+                     static_cast<unsigned>(preloaded));
+        }
+    }
+
     if (i2s_channel_enable(s_tx) != ESP_OK || i2s_channel_enable(s_rx) != ESP_OK) {
         ESP_LOGE(kTag, "i2s 通道使能失败");
         return ESP_FAIL;
@@ -411,7 +434,7 @@ void WakeWord::run()
     ESP_LOGI(kTag, "AFE: chunk=%d 通道=%d（%s）", chunk, ch,
              (ch >= 2) ? "麦克风+参考信号，AEC 已开" : "仅麦克风");
 
-    // 硬件采集缓冲：44.1kHz 立体声
+    // 硬件采集缓冲：16kHz 立体声（ES8311 输出在左槽位，右槽位为空）
     constexpr int kHwFrames = 512;
     static int16_t hw[kHwFrames * 2];
 
@@ -479,7 +502,7 @@ void WakeWord::run()
 
     // 唤醒后的录音缓冲（最长 6 秒 @16kHz = 96000 样本 = 192KB，放 PSRAM）
     // 正常会用 VAD 自动断句（说完就停），只有一直没停才录满 6 秒
-    constexpr int kRecordSamples = kAfeRate * 6;
+    constexpr int kRecordSamples = kAfeRate * 5;   // 最长 5 秒（原 6 秒）：控制 ASR 上传量和响应延迟
     auto* rec = static_cast<int16_t*>(
         heap_caps_malloc(kRecordSamples * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     if (rec == nullptr) {
@@ -511,6 +534,8 @@ void WakeWord::run()
     bool speech_seen = false;  // 本次录音是否已经检测到人声
     int quiet_chunks = 0;      // 人声之后连续安静的 10ms 块数
     int total_chunks = 0;      // 本次录音总块数（用于最短录音保护）
+    int ov_playing = 0;        // 本次录音窗口里"喇叭正在响"的块数（回声污染时长）
+
     int speech_chunks = 0;     // 连续有声的块数（要求持续 150ms 才算开始说话）
     int speech_total = 0;      // 本次录音累计有声道块数（不因静音清零）：关窗要求 ≥400ms 语音
     int noise_pk = 1200;       // 环境底噪峰值估计（自适应）
@@ -602,7 +627,7 @@ void WakeWord::run()
             }
         }
 
-        // 线性插值降采样 44.1k -> 16k
+        // 16k 直采（不需要重采样；kStep == 1 时下面的插值退化为直通）
         while (pos < frames) {
             // pos 可能是负数（跨块插值借用上一块最后一个样本），必须向下取整
             const int i0 = static_cast<int>(std::floor(pos));
@@ -615,6 +640,11 @@ void WakeWord::run()
 
             // 录音状态：把降采样后的 16k 样本存进缓冲
             const bool listen_paused = (pause_cnt_get() > 0);
+            // ★ 播放窗口：只要"有声音在放"（音乐 / TTS / 提示音）就一直听。
+            //   以前 TTS 播放期间是彻底不听（discard_input），导致"说停没反应"；
+            //   现在统一成：播放中继续录音 + 把播放音量压到 40% 给麦克风留余地，
+            //   识别结果只交给本地 MultiNet 做"停/换/音量"这类指令（见 main）。
+            const bool playback_window = audio_hub_busy();
 #if CONFIG_AMYAI_BARGE_IN
             // ★ 打断（barge-in）：靠 AEC 把喇叭自己的声音消掉，播报期间也继续听。
             //   但播报刚开始的 600ms 内仍按"暂停"处理：AEC 还没收敛，
@@ -633,32 +663,30 @@ void WakeWord::run()
                     vad_run_frames = 0;
                 }
 #endif
-                if (!listen_paused) {
+                // 播放中把音量压到 40%（给麦克风留余地），播完恢复
+                if (!playback_window) {
                     barge_done = false;   // 播报结束，下一轮可以再次打断
-                    audio_hub_set_duck(100);   // 没在播报：恢复正常音量
+                    audio_hub_set_duck(100);
                 } else {
-                    // 播报中：人声停了 300ms 就把音量放回去，
-                    // 否则每说一句话后面整段播报都被压在 21%
-                    if (vad_last_speech_us == 0 ||
-                        esp_timer_get_time() - vad_last_speech_us > 300LL * 1000) {
-                        audio_hub_set_duck(100);
-                    }
+                    audio_hub_set_duck(40);
                 }
             }
 #if CONFIG_AMYAI_BARGE_VOICE
-            const bool barge_window = barge_ok;
+            const bool barge_window = barge_ok || playback_window;
 #else
-            // 唤醒词打断模式：播报期间不开"自动录音窗口"。
-            // 否则回声会被录进去走 ASR/LLM/TTS，形成自问自答（实测 1 秒一轮）。
-            const bool barge_window = false;
+            // 播放窗口：有声音在放就一直录音（不再丢弃输入），交给本地指令匹配
+            const bool barge_window = playback_window;
 #endif
 #else
-            const bool barge_window = false;
+            const bool barge_window = playback_window;
 #endif
             // ★ 播报期间也要"开一个录音窗口"，否则 VAD 检测代码根本不执行
             //   （播报时正常流程里 recording 是 false，等于关掉了耳朵）
-            if (barge_window && !recording && enabled_ && !mic_dead) {
+            if (barge_window && !recording && (enabled_ || playback_window) && !mic_dead) {
+                // ★ 播放中不看 enabled_：TTS 播报时 enabled_ 是 false（唤醒后要等整轮
+                //   处理完才置回 true），但这时恰恰最需要听「停」。
                 recording = true;
+                s_utt_from_playback = true;   // 标记：这段录音来自播放窗口
                 rec_fill = 0;
                 afe_fill = 0;
                 speech_start = 0;
@@ -704,6 +732,14 @@ void WakeWord::run()
                     vad_pk = 0;
                     vad_n = 0;
                     ++total_chunks;
+                    // ★ 统计"这段录音里喇叭正在响"的时长：它是回声污染的量化指标，
+                    //   也用来判断这段录音到底是"播放窗口指令"还是"普通对话"。
+                    if (total_chunks == 1) {
+                        ov_playing = 0;
+                    }
+                    if (audio_hub_busy()) {
+                        ++ov_playing;
+                    }
 
                     // 底噪峰值自适应：慢速跟随最小值
                     if (pk < noise_pk) {
@@ -834,7 +870,7 @@ void WakeWord::run()
                 // ★ 关窗必须"累计真实语音 ≥ 400ms"：
                 //   提示音余响只有 100~200ms，凑不够这个量，因此不会把窗口提前关掉；
                 //   而用户真正说的话（≥400ms）即使落在收敛保护期里也能正常收进来。
-                const int speech_need = 40;   // 400ms 累计语音才算"用户开口"（能量门控已挡掉噪声）
+                const int speech_need = 30;   // 300ms 累计语音就算"用户开口"（能量门控已挡掉噪声）
                 const bool vad_done = speech_seen && speech_total >= speech_need &&
                                       quiet_chunks >= quiet_need && total_chunks >= min_chunks;
                 const int rec_limit = music_window_ ? (kAfeRate * 5 / 2) : kRecordSamples;   // 音乐窗口最多 2.5 秒
@@ -876,9 +912,10 @@ void WakeWord::run()
                             ESP_LOGI(kTag, "没听到人声，回到唤醒词模式");
                         }
                     } else {
-                        AMYAI_DIAGI(kTag, "录音结束：%d 样本（%.1f 秒）%s", rec_fill,
-                                 static_cast<float>(rec_fill) / kAfeRate,
-                                 vad_done ? "，VAD 断句" : "，录满上限");
+                        AMYAI_DIAGI(kTag, "录音结束：%d 样本（%.1f 秒）%s（累计语音 %d 块 / 静音 %d 块 / 已开口 %d）",
+                                 rec_fill, static_cast<float>(rec_fill) / kAfeRate,
+                                 vad_done ? "，VAD 断句" : "，录满上限",
+                                 speech_total, quiet_chunks, speech_seen ? 1 : 0);
 
                         if (on_utterance_) {
                             s_afe_pcm_len = static_cast<size_t>(afe_fill);
@@ -898,7 +935,50 @@ void WakeWord::run()
                             AMYAI_DIAGI(kTag, "交给云端 ASR：%u 样本（%.1f 秒，仅去前导静音）",
                                         static_cast<unsigned>(speech_len),
                                         static_cast<float>(speech_len) / kAfeRate);
-                            on_utterance_(rec + speech_start_raw, speech_len);
+                            // ★ 来源判定改成"看这段录音本身"：
+                            //   窗口里有一半以上的时间是喇叭在响 → 当播放窗口指令处理；
+                            //   否则当普通对话。不再依赖开窗时留下的标记（会串味）。
+                            const bool mostly_playing =
+                                (total_chunks > 0) && (ov_playing * 2 >= total_chunks);
+                            const bool from_playback = audio_hub_busy() || mostly_playing;
+                            s_utt_from_playback = from_playback;
+
+                            // ★ 每次送给 ASR 前记一条质量账：
+                            //   语音块 = 能量判定的"有人说话"时长（近似真人声）
+                            //   播放重叠 = 录音期间喇叭在响的时长（回声污染的量）
+                            AMYAI_DIAGI(kTag,
+                                        "[ASR输入] %.1f 秒 | 峰值 %d | 语音 %d/%d 块(%.0f%%) | "
+                                        "播放重叠 %d 块(%.0f%%) | 来源=%s",
+                                        static_cast<float>(speech_len) / kAfeRate,
+                                        dbg_pk_max,
+                                        speech_total, total_chunks,
+                                        total_chunks ? 100.0f * speech_total / total_chunks : 0.0f,
+                                        ov_playing,
+                                        total_chunks ? 100.0f * ov_playing / total_chunks : 0.0f,
+                                        from_playback ? "播放窗口" : "普通对话");
+
+                            // ★ 回声/噪声过滤：普通对话路径下，如果这段录音大部分时间
+                            //   喇叭都在响、而"有人说话"的占比又不高，基本就是回声被能量判据
+                            //   误当成说话。这种不送云端 ASR——省一次调用，也避免莫名其妙
+                            //   的回复（实测：讲笑话期间录到 1.3 秒回声，云端识别出乱七八糟的文字）。
+                            const float voice_ratio =
+                                total_chunks ? static_cast<float>(speech_total) / total_chunks : 0.0f;
+                            const float echo_ratio =
+                                total_chunks ? static_cast<float>(ov_playing) / total_chunks : 0.0f;
+                            const bool suspicious_echo =
+                                (echo_ratio >= 0.35f) && (voice_ratio < 0.55f);
+
+                            // 播放窗口录到的话 → 直接回调处理（停/换/音量），不进对话队列。
+                            // 播报时对话任务正忙着跑 TTS，进队列会被当成"上一段还在处理"丢掉。
+                            if (from_playback && on_playback_cmd_) {
+                                on_playback_cmd_(rec + speech_start_raw, speech_len);
+                            } else if (suspicious_echo) {
+                                AMYAI_DIAGW(kTag,
+                                            "[跳过ASR] 疑似回声：语音 %.0f%% / 播放重叠 %.0f%%",
+                                            100.0f * voice_ratio, 100.0f * echo_ratio);
+                            } else if (on_utterance_) {
+                                on_utterance_(rec + speech_start_raw, speech_len);
+                            }
 #if AMYAI_DIAG_ENABLE
                             // 处理完一轮后打一次资源水位：查栈溢出 / 内存泄漏
                             AMYAI_DIAGV(kTag, "[资源] 唤醒任务剩余栈 %u 字节 | 内部RAM %u 空闲(最大块 %u) | PSRAM %u 空闲",
@@ -1184,7 +1264,10 @@ void WakeWord::run()
                     }
 #endif
                     // 录音期间把 AFE 处理后的音频存一份（给 MultiNet 用）
-                    if (recording && pause_cnt_get() == 0 && res->data != nullptr &&
+                    // ★ 播放中（audio_hub_busy）也要存：TTS 播报会 tts_set_paused(true)，
+                    //   如果只认 pause_cnt==0，播放窗口录到的音频根本不会进这个缓冲，
+                    //   MultiNet 拿到的是上一轮的旧音频 → 说「停」永远识别不出来。
+                    if (recording && (pause_cnt_get() == 0 || audio_hub_busy()) && res->data != nullptr &&
                         res->data_size > 0 && afe_pcm != nullptr) {
                         const int n = res->data_size / static_cast<int>(sizeof(int16_t));
                         if (afe_fill + n <= kRecordSamples) {
@@ -1223,6 +1306,7 @@ void WakeWord::run()
                         }
                         play_prompt();          // 先回一句「在的」
                         recording = true;
+                        s_utt_from_playback = false;   // 唤醒后的录音走完整流程
                         rec_fill = 0;
                         afe_fill = 0;
                         vad_acc = 0;
@@ -1346,6 +1430,13 @@ void wake_diag_vad_reset()
 {
     s_diag_vad_speech = 0;
     s_diag_vad_total = 0;
+}
+
+// 最近这段录音是不是"播放窗口"里录的（音乐/TTS 播放中）。
+// main 据此只做本地播放指令匹配，不送云端。
+bool wake_last_utterance_from_playback()
+{
+    return s_utt_from_playback;
 }
 
 void wake_diag_vad_get(uint32_t* speech, uint32_t* total)

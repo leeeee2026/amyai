@@ -630,11 +630,12 @@ bool validate_command(const std::string& text)
 // ---------------------------------------------------------------------------
 namespace {
 
-std::function<void(const int16_t*, size_t)> g_pipeline;   // 真正的对话逻辑（在 app_main 里赋值）
+std::function<void(const int16_t*, size_t, const char*)> g_pipeline;   // 真正的对话逻辑（在 app_main 里赋值）
 
 struct ConvJob {
     int16_t* pcm;      // PSRAM 里的一份录音
     size_t   n;        // 采样点数
+    char*    text;     // 非空 = 跳过 ASR，直接用这段文字走 LLM（播报中说「换一个」用）
 };
 QueueHandle_t s_conv_q = nullptr;
 
@@ -645,14 +646,36 @@ void conv_task(void*)
         if (xQueueReceive(s_conv_q, &job, portMAX_DELAY) != pdTRUE) {
             continue;
         }
-        if (job.pcm != nullptr) {
-            if (g_pipeline) {
-                g_pipeline(job.pcm, job.n);
-            }
-            free(job.pcm);
-            job.pcm = nullptr;
+        if (g_pipeline && (job.pcm != nullptr || job.text != nullptr)) {
+            g_pipeline(job.pcm, job.n, job.text);
         }
+        if (job.pcm != nullptr) {
+            free(job.pcm);
+        }
+        if (job.text != nullptr) {
+            free(job.text);
+        }
+        job.pcm = nullptr;
+        job.text = nullptr;
     }
+}
+
+// 播报中说「换一个」：没有录音可用，直接把文字投给流水线（跳过 ASR）
+void conv_submit_text(const char* text)
+{
+    if (text == nullptr || s_conv_q == nullptr) {
+        return;
+    }
+    if (uxQueueMessagesWaiting(s_conv_q) >= 1) {
+        return;
+    }
+    ConvJob job{};
+    job.text = static_cast<char*>(malloc(std::strlen(text) + 1));
+    if (job.text == nullptr) {
+        return;
+    }
+    std::strcpy(job.text, text);
+    xQueueSend(s_conv_q, &job, 0);
 }
 
 // 唤醒任务调用：拷贝录音 + 投递，立刻返回
@@ -676,12 +699,91 @@ void conv_submit(const int16_t* pcm, size_t samples)
         return;
     }
     memcpy(buf, pcm, samples * sizeof(int16_t));
-    ConvJob job{buf, samples};
+    ConvJob job{};
+    job.pcm = buf;
+    job.n = samples;
+    job.text = nullptr;
     if (xQueueSend(s_conv_q, &job, 0) != pdTRUE) {
         free(buf);
     } else {
         ESP_LOGI("amyai", "录音已投递给对话任务（%u 样本），唤醒任务继续聆听",
                  static_cast<unsigned>(samples));
+    }
+}
+
+static WakeWord* g_wake_ptr = nullptr;   // 给文件作用域的回调用
+static WakeWord* wake_ptr() { return g_wake_ptr; }
+
+// 播放窗口指令处理：音乐/TTS 正在播时录到的一句话，只认本地指令。
+// ⚠️ 这个函数在【唤醒任务】里同步执行，必须快（本地 MultiNet 约 200~400ms）。
+//    不能走对话队列——播报时对话任务正忙着跑 TTS，进队列会被当成"上一段还在处理"丢掉。
+static void handle_playback_command(const int16_t* pcm, size_t samples)
+{
+    (void)pcm;
+    (void)samples;
+    if (!local_asr_ready()) {
+        return;
+    }
+    size_t afe_len = 0;
+    const int16_t* afe_pcm = wake_afe_pcm(&afe_len);
+    std::string cmd;
+    if (afe_pcm == nullptr || !local_asr_recognize(afe_pcm, afe_len, &cmd)) {
+        ESP_LOGI(kTag, "【播放窗口】未命中，忽略（不送云端）");
+        return;
+    }
+    // 1) 音量
+    if (cmd.find("volume_up") != std::string::npos) {
+        int v = audio_hub_get_volume() + 10;
+        if (v > 100) v = 100;
+        audio_hub_set_volume(v);
+        ESP_LOGI(kTag, "【播放窗口】音量 -> %d%%", v);
+        return;
+    }
+    if (cmd.find("volume_down") != std::string::npos) {
+        int v = audio_hub_get_volume() - 10;
+        if (v < 10) v = 10;
+        audio_hub_set_volume(v);
+        ESP_LOGI(kTag, "【播放窗口】音量 -> %d%%", v);
+        return;
+    }
+    // 2) 「停」：音乐和 TTS 都停，立刻掐断
+    if (cmd.find("music_stop") != std::string::npos) {
+        ESP_LOGI(kTag, "【播放窗口】停止 -> %s", cmd.c_str());
+        if (music_is_playing()) {
+            music_stop();
+            if (wake_ptr() != nullptr) wake_ptr()->set_music_window(false);
+        }
+        tts_request_cancel();
+        audio_hub_request_preempt(AUDIO_PRIO_PROMPT);
+        return;
+    }
+    // 3) 「换」：音乐换歌；讲笑话/讲故事则重新生成一个
+    if (cmd.find("music_next") != std::string::npos) {
+        if (music_is_playing()) {
+            ESP_LOGI(kTag, "【播放窗口】换一首");
+            if (music_next()) {
+                ESP_LOGI(kTag, "【音乐】换到：%s", music_current());
+            }
+        } else {
+            ESP_LOGI(kTag, "【播放窗口】换一个（重新生成）");
+            tts_request_cancel();
+            audio_hub_request_preempt(AUDIO_PRIO_PROMPT);
+            conv_submit_text("换一个");
+        }
+        return;
+    }
+    // 4) 按摩类指令（停止/暂停…）：先停播报，再正常下发主控
+    if (cmd.find("\"cmd\":") != std::string::npos) {
+        ESP_LOGI(kTag, "【播放窗口】按摩指令，先停播报 -> %s", cmd.c_str());
+        tts_request_cancel();
+        if (music_is_playing()) {
+            music_stop();
+            if (wake_ptr() != nullptr) wake_ptr()->set_music_window(false);
+        }
+        if (validate_command(cmd)) {
+            uart_link_send_command(cmd);
+        }
+        return;
     }
 }
 
@@ -802,6 +904,7 @@ extern "C" void app_main(void)
     }
 
     static WakeWord wake;
+    g_wake_ptr = &wake;
 
     // ★ 开机 2 秒后就允许唤醒，不等网络流程（Wi-Fi 关联失败 + 联网检测可能拖到十几秒）。
     //   没网时唤醒走离线分支：播固件内置的「网络未连接」，本地命令词仍然可用，
@@ -817,7 +920,7 @@ extern "C" void app_main(void)
         "boot_ready", 2560, &s_ready_delay_ms, 3, nullptr);
 
     // 流水线本体（在独立任务里执行，唤醒任务不再被它阻塞）
-    g_pipeline = [&](const int16_t* pcm, size_t samples) {
+    g_pipeline = [&](const int16_t* pcm, size_t samples, const char* preset_text) {
             // 0. 网络没就绪时，仍然给离线命令词一个机会（这正是本地识别最大的价值）
             if (!g_net_ready) {
                 std::string local_cmd;
@@ -833,6 +936,79 @@ extern "C" void app_main(void)
                 ESP_LOGW(kTag, "网络还没连上，播放本地提示音");
                 local_play_no_net();   // 本地音频，不依赖网络；15 秒冷却
                 wake.cancel_follow_up();
+                return;
+            }
+
+            // ★ 0. 播放窗口（音乐 / TTS 播报 / 提示音正在放）：只认本地指令，绝不送云端
+            //   以前的痛点：
+            //     - 放带歌词的歌，歌词被云端 ASR 转成文字，含「停/关掉」就误停
+            //     - 讲笑话时录音是暂停的，说「停」完全没反应
+            //     - 每段歌词都是一次计费调用
+            //   现在统一：播放中继续录音（音量压到 40%），只喂本地 MultiNet（165 条固定词表），
+            //   命中"停/换/音量/按摩指令"才执行，其余一律忽略。
+            if (preset_text == nullptr && wake_last_utterance_from_playback() && local_asr_ready()) {
+                size_t afe_len = 0;
+                const int16_t* afe_pcm = wake_afe_pcm(&afe_len);
+                std::string local_cmd;
+                const bool hit = (afe_pcm != nullptr && local_asr_recognize(afe_pcm, afe_len, &local_cmd));
+                if (hit) {
+                    // 1) 音量
+                    if (local_cmd.find("volume_up") != std::string::npos) {
+                        int v = audio_hub_get_volume() + 10;
+                        if (v > 100) v = 100;
+                        audio_hub_set_volume(v);
+                        ESP_LOGI(kTag, "【播放窗口】音量 -> %d%%", v);
+                        return;
+                    }
+                    if (local_cmd.find("volume_down") != std::string::npos) {
+                        int v = audio_hub_get_volume() - 10;
+                        if (v < 10) v = 10;
+                        audio_hub_set_volume(v);
+                        ESP_LOGI(kTag, "【播放窗口】音量 -> %d%%", v);
+                        return;
+                    }
+                    // 2) 「停」：音乐和 TTS 都停
+                    if (local_cmd.find("music_stop") != std::string::npos) {
+                        ESP_LOGI(kTag, "【播放窗口】停止 -> %s", local_cmd.c_str());
+                        if (music_is_playing()) {
+                            music_stop();
+                            wake.set_music_window(false);
+                        }
+                        tts_request_cancel();
+                        audio_hub_request_preempt(AUDIO_PRIO_PROMPT);   // 立刻掐断当前音频
+                        return;
+                    }
+                    // 3) 「换」：音乐换歌；讲笑话/讲故事则重新生成一个
+                    if (local_cmd.find("music_next") != std::string::npos) {
+                        if (music_is_playing()) {
+                            ESP_LOGI(kTag, "【播放窗口】换一首");
+                            if (music_next()) {
+                                ESP_LOGI(kTag, "【音乐】换到：%s", music_current());
+                            }
+                        } else {
+                            ESP_LOGI(kTag, "【播放窗口】换一个（重新生成）");
+                            tts_request_cancel();
+                            audio_hub_request_preempt(AUDIO_PRIO_PROMPT);   // 立刻掐断当前音频
+                            conv_submit_text("换一个");
+                        }
+                        return;
+                    }
+                    // 4) 按摩类指令（停止/暂停…）：先停播报，再正常下发主控
+                    if (local_cmd.find("\"cmd\":") != std::string::npos) {
+                        ESP_LOGI(kTag, "【播放窗口】按摩指令，先停播报 -> %s", local_cmd.c_str());
+                        tts_request_cancel();
+                        if (music_is_playing()) {
+                            music_stop();
+                            wake.set_music_window(false);
+                        }
+                        if (validate_command(local_cmd)) {
+                            uart_link_send_command(local_cmd);
+                        }
+                        return;
+                    }
+                }
+                // 没命中（歌词语音、TTS 回声、环境声）：静默忽略，不送云端
+                ESP_LOGI(kTag, "【播放窗口】未命中，忽略（不送云端）");
                 return;
             }
 
@@ -872,9 +1048,10 @@ extern "C" void app_main(void)
                 //   AEC 还没收敛，容易把自己的播报声当成用户说话）
             }
 
-            // 2. 语音 -> 文字（云端）
+            // 2. 语音 -> 文字（云端）。preset_text 非空时跳过 ASR（播报中说「换一个」用）
             const int64_t t_cb0 = esp_timer_get_time();
-            const std::string text = asr_transcribe(pcm, samples);
+            const std::string text = (preset_text != nullptr) ? std::string(preset_text)
+                                                             : asr_transcribe(pcm, samples);
             const int64_t t_asr = (esp_timer_get_time() - t_cb0) / 1000;
             if (text.empty()) {
                 ESP_LOGE(kTag, "语音识别失败");
@@ -1070,12 +1247,14 @@ extern "C" void app_main(void)
                     }
                 } else {
                     const char* query = cJSON_IsString(q) ? q->valuestring : "";
-                    if (music_play(query)) {
-                        wake.set_music_window(true);   // 开启免唤醒词监听（只认"停/关掉"）
+                    cJSON* qpy = cJSON_GetObjectItem(root, "query_py");
+                    const char* query_py = cJSON_IsString(qpy) ? qpy->valuestring : "";
+                    if (music_play(query, query_py)) {
+                        wake.set_music_window(true);   // 开启免唤醒词监听（只认"停/换/音量"）
                         ESP_LOGI(kTag, "【音乐】开始播放：%s", music_current());
                     } else {
-                        ESP_LOGW(kTag, "【音乐】曲库没有「%s」", query);
-                        tts_speak("这个我这儿还没有。");
+                        ESP_LOGW(kTag, "【音乐】曲库匹配失败：query=「%s」拼音=「%s」", query, query_py);
+                        tts_speak("没听清，请再说一次。");
                     }
                 }
             } else if (std::strcmp(intent, "unknown") == 0) {
@@ -1133,6 +1312,8 @@ extern "C" void app_main(void)
         [](const int16_t* pcm, size_t samples) {
             conv_submit(pcm, samples);
         });
+    // 播放窗口（音乐/TTS 播放中）录到的指令：在唤醒任务里同步处理
+    wake.set_playback_cmd(handle_playback_command);
     // ★ 离线命令词识别（MultiNet）：放到独立任务里延迟初始化。
     //   原因：MultiNet 加载模型要 1.5~2 秒，如果放在唤醒监听启动的同一个上下文里跑，
     //   会把 I2S 读取堵住，麦克风直接断流重启。延迟到系统稳定后再建。

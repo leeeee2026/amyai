@@ -1,8 +1,10 @@
 #include "music_player.h"
 
 #include <atomic>
+#include <algorithm>
 #include <cstring>
 #include <string>
+#include <vector>
 
 #include "esp_heap_caps.h"
 #include "freertos/idf_additions.h"
@@ -38,10 +40,14 @@ const Track kTracks[] = {
     {"节奏", "bg_up.wav", "动感节奏"},
     // 合成音效（占位，等真实素材）
     {"雨", "rain_16k.wav", "雨声"},
+    {"雨声", "rain_16k.wav", "雨声"},
     {"海浪", "ocean_16k.wav", "海浪"},
     {"海", "ocean_16k.wav", "海浪"},
     {"森林", "forest_16k.wav", "森林"},
     {"鸟", "forest_16k.wav", "森林鸟鸣"},
+    {"风", "wind_16k.wav", "风声"},
+    {"风声", "wind_16k.wav", "风声"},
+    {"大风", "wind_16k.wav", "风声"},
     {"助眠", "sleep_16k.wav", "助眠"},
     {"睡", "sleep_16k.wav", "助眠"},
     {"放松", "sleep_16k.wav", "放松"},
@@ -62,6 +68,129 @@ const Track kTracks[] = {
     {"relax", "sleep_16k.wav", "放松"},
     {"white noise", "rain_16k.wav", "白噪音"},
 };
+
+// ---------------------------------------------------------------- 拼音匹配
+// 云端 ASR 的同音错字很常见（"雨声" -> "鱼生"），按中文字符匹配必然失败。
+// 这一层按**拼音音节**匹配，并对地区口音做模糊归一：
+//   平翘舌   zh→z  ch→c  sh→s
+//   前后鼻音 ang→an eng→en ing→in
+//   n/l 不分 n→l（只作用于声母）
+// 归一后音节序列相同、或编辑距离 ≤ max(1, 音节数/3) 就算命中。
+struct PyTrack { const char* py; const char* file; const char* name; };
+const PyTrack kPyTracks[] = {
+    {"yu sheng", "rain_16k.wav", "雨声"},
+    {"xia yu", "rain_16k.wav", "雨声"},
+    {"yu", "rain_16k.wav", "雨声"},
+    {"bai zao yin", "rain_16k.wav", "白噪音"},
+    {"hai lang", "ocean_16k.wav", "海浪"},
+    {"da hai", "ocean_16k.wav", "海浪"},
+    {"hai", "ocean_16k.wav", "海浪"},
+    {"sen lin", "forest_16k.wav", "森林"},
+    {"niao", "forest_16k.wav", "森林鸟鸣"},
+    {"feng sheng", "wind_16k.wav", "风声"},
+    {"da feng", "wind_16k.wav", "风声"},
+    {"feng", "wind_16k.wav", "风声"},
+    {"qing yin yue", "bg_soft.wav", "轻音乐"},
+    {"yin yue", "bg_soft.wav", "轻音乐"},
+    {"ge", "bg_soft.wav", "轻音乐"},
+    {"zhu mian", "rain_16k.wav", "助眠"},
+    {"fang song", "rain_16k.wav", "放松"},
+    {"shui mian", "rain_16k.wav", "助眠"},
+    {"dong gan", "bg_up.wav", "动感节奏"},
+    {"jie zou", "bg_up.wav", "动感节奏"},
+    {"chun tian", "bg_light.wav", "春日轻快"},
+    {"gang qin", "bg_soft.wav", "轻音乐"},
+    {"xiao xing xing", "bg_soft.wav", "小星星"},
+};
+
+// 音节归一（地区口音模糊）
+std::string fuzzy_syllable(const std::string& s)
+{
+    std::string r = s;
+    // 声母
+    if (r.rfind("zh", 0) == 0) {
+        r = "z" + r.substr(2);
+    } else if (r.rfind("ch", 0) == 0) {
+        r = "c" + r.substr(2);
+    } else if (r.rfind("sh", 0) == 0) {
+        r = "s" + r.substr(2);
+    } else if (r.rfind("n", 0) == 0) {
+        r = "l" + r.substr(1);          // n/l 不分（只改声母）
+    }
+    // 前后鼻音
+    if (r.size() > 3 && r.compare(r.size() - 3, 3, "ang") == 0) {
+        r.replace(r.size() - 3, 3, "an");
+    } else if (r.size() > 3 && r.compare(r.size() - 3, 3, "eng") == 0) {
+        r.replace(r.size() - 3, 3, "en");
+    } else if (r.size() > 3 && r.compare(r.size() - 3, 3, "ing") == 0) {
+        r.replace(r.size() - 3, 3, "in");
+    }
+    return r;
+}
+
+void split_py(const std::string& py, std::vector<std::string>& out)
+{
+    out.clear();
+    std::string cur;
+    for (char c : py) {
+        if (c == ' ' || c == '\t' || c == '\'') {
+            if (!cur.empty()) {
+                out.push_back(fuzzy_syllable(cur));
+                cur.clear();
+            }
+        } else if (c >= 'A' && c <= 'Z') {
+            cur.push_back(static_cast<char>(c - 'A' + 'a'));
+        } else if ((c >= 'a' && c <= 'z') || c == '_') {
+            cur.push_back(c);
+        }
+        // 声调数字/符号直接丢掉
+    }
+    if (!cur.empty()) {
+        out.push_back(fuzzy_syllable(cur));
+    }
+}
+
+int edit_distance(const std::vector<std::string>& a, const std::vector<std::string>& b)
+{
+    const size_t n = a.size();
+    const size_t m = b.size();
+    std::vector<std::vector<int>> d(n + 1, std::vector<int>(m + 1, 0));
+    for (size_t i = 0; i <= n; ++i) d[i][0] = static_cast<int>(i);
+    for (size_t j = 0; j <= m; ++j) d[0][j] = static_cast<int>(j);
+    for (size_t i = 1; i <= n; ++i) {
+        for (size_t j = 1; j <= m; ++j) {
+            const int cost = (a[i - 1] == b[j - 1]) ? 0 : 1;
+            d[i][j] = std::min({d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost});
+        }
+    }
+    return d[n][m];
+}
+
+// 拼音匹配：返回命中的曲目，没有返回 nullptr
+const PyTrack* match_pinyin(const std::string& query_py)
+{
+    std::vector<std::string> q;
+    split_py(query_py, q);
+    if (q.empty()) {
+        return nullptr;
+    }
+    const PyTrack* best = nullptr;
+    int best_dist = 1000;
+    for (const auto& t : kPyTracks) {
+        std::vector<std::string> k;
+        split_py(t.py, k);
+        if (k.empty()) {
+            continue;
+        }
+        const int dist = edit_distance(q, k);
+        const int allow = std::max(1, static_cast<int>(k.size()) / 3);
+        if (dist <= allow && dist < best_dist) {
+            best = &t;
+            best_dist = dist;
+        }
+    }
+    return best;
+}
 
 const char* const kDefaultFile = "bg_soft.wav";
 const char* const kDefaultName = "轻音乐";
@@ -423,9 +552,9 @@ bool music_next()
     return start_track(kRotation[s_rot_idx].file, kRotation[s_rot_idx].name);
 }
 
-bool music_play(const std::string& query)
+bool music_play(const std::string& query, const std::string& query_py)
 {
-    if (query.empty()) {
+    if (query.empty() && query_py.empty()) {
         return false;
     }
     // "换一首 / 下一首 / 换个别的" 这类：直接切到轮播的下一首
@@ -435,7 +564,14 @@ bool music_play(const std::string& query)
         return music_next();
     }
 
+    // ★ 优先按拼音匹配（容忍同音错字 + 地区口音）
     const Track* hit = nullptr;
+    const PyTrack* py_hit = match_pinyin(query_py);
+    if (py_hit != nullptr) {
+        ESP_LOGI(kTag, "拼音命中：「%s」-> %s", query_py.c_str(), py_hit->name);
+        return start_track(py_hit->file, py_hit->name);
+    }
+    // 拼音没给或没命中，退回中文子串匹配
     for (const auto& t : kTracks) {
         if (std::strstr(query.c_str(), t.keyword) != nullptr) {
             hit = &t;
@@ -454,9 +590,9 @@ bool music_play(const std::string& query)
         return start_track(hit->file, hit->name);
     }
 
-    ESP_LOGW(kTag, "曲库里没有匹配「%s」，改播默认轻音乐", query.c_str());
-    s_rot_idx = 0;
-    return start_track(kDefaultFile, kDefaultName);
+    // ★ 不再默默播默认曲：交给上层反问「没听清，请再说一次」
+    ESP_LOGW(kTag, "曲库里没有匹配「%s」（拼音「%s」）", query.c_str(), query_py.c_str());
+    return false;
 }
 
 void music_stop()
