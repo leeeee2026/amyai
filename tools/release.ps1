@@ -22,7 +22,19 @@ $env:PYTHONUTF8 = '1'
 # 1) 编译
 & { . 'C:\Espressif\tools\Microsoft.051e4c4.PowerShell_profile.ps1' }
 Set-Location 'E:\work\amyai'
-# 版本号是 1.0.<git 提交数>，CMake 会缓存它；每次发布前强制重新配置，保证版本号跟着提交走
+
+# 测试构建号 +1（版本号第四位）：每次发布都不同，OTA 才会认新版本
+$buildNoFile = 'E:\work\amyai\.build_no'
+$buildNo = 0
+if (Test-Path $buildNoFile) {
+    $raw = (Get-Content $buildNoFile -Raw).Trim()
+    if ($raw -match '^\d+$') { $buildNo = [int]$raw }
+}
+$buildNo++
+[System.IO.File]::WriteAllText($buildNoFile, "$buildNo", (New-Object System.Text.UTF8Encoding($false)))
+Write-Output "BUILD_NO=$buildNo"
+
+# 版本号是 1.0.<git 提交数>.<构建号>，CMake 会缓存它；每次发布前强制重新配置
 idf.py reconfigure
 if ($LASTEXITCODE -ne 0) {
     Write-Output 'RECONFIGURE_FAILED'

@@ -95,3 +95,6 @@ desktop.ini
 !sdkconfig.defaults
 !dependencies.lock
 !main/idf_component.yml
+
+# 本地的测试构建号（每次 release 自增）
+.build_no

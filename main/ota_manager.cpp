@@ -1,4 +1,4 @@
-﻿#include "ota_manager.h"
+#include "ota_manager.h"
 
 #include <cstdarg>
 #include <cstdio>
@@ -74,16 +74,18 @@ void set_message(const char* fmt, ...)
     va_end(ap);
 }
 
-// "1.0.12" 这种版本号按数字段比较：a>b 返回 1，相等 0，a<b 返回 -1
+// "1.0.42.03" 这种版本号按数字段比较：a>b 返回 1，相等 0，a<b 返回 -1
 int version_compare(const char* a, const char* b)
 {
-    int a1 = 0, a2 = 0, a3 = 0;
-    int b1 = 0, b2 = 0, b3 = 0;
-    sscanf(a, "%d.%d.%d", &a1, &a2, &a3);
-    sscanf(b, "%d.%d.%d", &b1, &b2, &b3);
-    if (a1 != b1) return (a1 > b1) ? 1 : -1;
-    if (a2 != b2) return (a2 > b2) ? 1 : -1;
-    if (a3 != b3) return (a3 > b3) ? 1 : -1;
+    int av[4] = {0, 0, 0, 0};
+    int bv[4] = {0, 0, 0, 0};
+    sscanf(a, "%d.%d.%d.%d", &av[0], &av[1], &av[2], &av[3]);
+    sscanf(b, "%d.%d.%d.%d", &bv[0], &bv[1], &bv[2], &bv[3]);
+    for (int i = 0; i < 4; ++i) {
+        if (av[i] != bv[i]) {
+            return (av[i] > bv[i]) ? 1 : -1;
+        }
+    }
     return 0;
 }
 
