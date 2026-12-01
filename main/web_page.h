@@ -159,7 +159,7 @@ body::before{content:"";position:fixed;inset:0;pointer-events:none;
 .otarow>span{color:#8B96AB}
 .otarow>b{color:#E6EDF7;font-weight:600;font-variant-numeric:tabular-nums}
 .otabtns{display:flex;flex-wrap:wrap;gap:10px;margin-top:12px;align-items:stretch}
-.otabtns .btn{flex:1 1 30%;min-width:92px;width:auto;height:44px;font-size:14px;padding:0 4px;white-space:nowrap;letter-spacing:0}
+.otabtns .btn{flex:1 1 100%;min-width:92px;width:auto;height:44px;font-size:14px;padding:0 4px;white-space:nowrap;letter-spacing:0}
 /* 页面里有一条给配网页用的 .btn.primary{height:46px;margin-top:15px}，
    特异性相同会串到这里，让"更新"按钮比另外两个高 2px、往下偏 15px。
    这里用 .otabtns .btn.xxx 把它压回去。 */
@@ -414,11 +414,10 @@ body::before{content:"";position:fixed;inset:0;pointer-events:none;
       <div class="otarow"><span>当前版本</span><b id="otaCur">-</b></div>
       <div class="otarow"><span>最新版本</span><b id="otaLatest">-</b></div>
       <div class="otabar" id="otaBarWrap"><i id="otaBar"></i></div>
-      <p class="tip" id="otaMsg">点「检查更新」查询服务器上的版本，确认后再点「更新」。</p>
+      <p class="tip" id="otaMsg">正在查询版本…</p>
+      <p class="tip">固件由设备自己从服务器下载安装，<b>不消耗手机流量</b>；升级中请勿断电。</p>
       <div class="otabtns">
-        <button class="btn soft" id="otaCheckBtn" onclick="otaCheck()">检查更新</button>
-        <button class="btn primary" id="otaStartBtn" onclick="otaStart()" disabled>更新</button>
-        <button class="btn soft" id="otaCancelBtn" onclick="otaCancel()" disabled>取消</button>
+        <button class="btn primary" id="otaStartBtn" onclick="otaAction()" disabled>更新</button>
       </div>
     </div>
 
@@ -452,34 +451,44 @@ function go(p,el){
   $('title').textContent=TITLES[p];
   $('main').scrollTop=0;
   // 进入"高级设置"才轮询升级状态，离开就停，省得一直在发请求
-  if(p==='adv'){ otaPoll(); if(!OTAT){OTAT=setInterval(otaPoll,1000)} }
+  if(p==='adv'){ otaCheck(); if(!OTAT){OTAT=setInterval(otaPoll,1000)} }
   else if(OTAT){ clearInterval(OTAT); OTAT=null; }
 }
 
 // ---------------- 固件升级 ----------------
 var OTAT=null;
 var otaRebooting=false;   // 升级完成、设备正在重启
+var OTALAST={};
+function otaButton(st,p,label){
+  var b=$('otaStartBtn');
+  b.textContent=label;
+  b.disabled=(st===1||st===4||st===2||st===5);
+}
 function otaRender(s){
   // 设备重启前标记过 -> 现在又能连上了，说明新固件已经起来，直接刷新页面显示新版本
   if(otaRebooting){ location.reload(); return; }
-  s=s||{};
+  s=s||{}; OTALAST=s;
   $('otaCur').textContent=s.current||'-';
   $('otaLatest').textContent=s.latest||'-';
   var st=s.state|0,p=s.progress|0;
   var downloading=(st===4);
   $('otaBarWrap').classList.toggle('on',downloading||st===5);
   $('otaBar').style.width=(downloading?p:(st===5?100:0))+'%';
-  $('otaCheckBtn').disabled=(st===1||st===4);
-  $('otaStartBtn').disabled=(st!==3);
-  $('otaCancelBtn').disabled=(st!==4);
   if(st===5){
     otaRebooting=true;
     $('otaMsg').textContent='升级完成，设备正在重启…页面会自动刷新';
     return;
   }
+  if(st===4){ otaButton(st,p,'更新中 '+p+'%'); }
+  else if(st===3){ otaButton(st,p,'更新'); }
+  else if(st===2){ otaButton(st,p,'已是最新'); }
+  else if(st===1){ otaButton(st,p,'检查中…'); }
+  else if(st===7){ otaButton(st,p,'重试'); }
+  else { otaButton(st,p,'检查更新'); }
+
   if(s.message){$('otaMsg').textContent=s.message+(downloading?('（'+p+'%'+(s.speed?(' · '+s.speed+' KB/s'):'')+'）'):'')}
   else if(s.latest && s.current && s.latest===s.current){$('otaMsg').textContent='已是最新版本'}
-  else{$('otaMsg').textContent='点「检查更新」查询服务器上的版本，确认后再点「更新」。'}
+  else{$('otaMsg').textContent='更新由设备直接下载安装，不消耗手机流量。'}
 }
 function otaPoll(){
   fetch('/ota/status').then(function(r){return r.json()}).then(otaRender).catch(function(){
@@ -497,17 +506,19 @@ function otaCheck(){
   }).catch(function(){toast('查询失败')});
   if(!OTAT){OTAT=setInterval(otaPoll,1000)}
 }
-function otaStart(){
-  if(!confirm('确定现在升级吗？升级过程中请勿断电。')) return;
-  $('otaMsg').textContent='开始下载…';
-  fetch('/ota/start',{method:'POST'}).then(function(){
-    setTimeout(otaPoll,500);
-  }).catch(function(){toast('启动失败')});
-  if(!OTAT){OTAT=setInterval(otaPoll,1000)}
-}
-function otaCancel(){
-  fetch('/ota/cancel',{method:'POST'}).then(function(){setTimeout(otaPoll,400)})
-    .catch(function(){toast('取消失败')});
+function otaAction(){
+  var st=OTALAST.state|0;
+  if(st===3){
+    // 已确认就不允许取消，升级过程不可中断
+    if(!confirm('确定现在升级吗？升级过程中请勿断电。')) return;
+    $('otaMsg').textContent='开始下载…';
+    fetch('/ota/start',{method:'POST'}).then(function(){
+      setTimeout(otaPoll,500);
+    }).catch(function(){toast('启动失败')});
+    if(!OTAT){OTAT=setInterval(otaPoll,1000)}
+  }else{
+    otaCheck();
+  }
 }
 function pick(el){
   var kids=el.parentNode.children;
