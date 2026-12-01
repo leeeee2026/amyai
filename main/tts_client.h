@@ -41,6 +41,11 @@ void tts_flush();
 // 打断：请求立刻停止播报并中止正在进行的合成
 void tts_request_cancel();
 
+// 彻底中止：清管道 + 关闭音频流 + 恢复录音。
+// 打断/停止时应该用这个——只用 tts_request_cancel 会留下未关闭的音频流，
+// audio_hub 会一直认为"还在播"，后续播放叠在一起就是"语音乱了"。
+void tts_abort_now();
+
 // 是否处于"被打断"状态（流水线据此放弃后续句子）
 bool tts_is_cancelled();
 

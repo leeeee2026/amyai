@@ -1,4 +1,4 @@
-// amyai —— ESP32-S3 Wi-Fi 上网示例（C++）
+﻿// amyai —— ESP32-S3 Wi-Fi 上网示例（C++）
 //
 // 流程：NVS -> netif/event loop -> Wi-Fi STA -> 扫描或连接 -> 获取 IP -> DNS + HTTP 验证上网
 // 未配置 SSID 时会自动扫描附近网络并打印列表，方便直接照着填。
@@ -863,7 +863,7 @@ void conv_submit(const int16_t* pcm, size_t samples)
             return;
         }
         ESP_LOGW("amyai", "【忙】收到唤醒词，打断当前这轮");
-        tts_request_cancel();
+        tts_abort_now();
         audio_hub_request_preempt(AUDIO_PRIO_PROMPT);
     }
     // 上一段还在处理就不排队了（用户又说了新的也没意义，还会堆积内存）
@@ -935,7 +935,7 @@ static void handle_playback_command(const int16_t* pcm, size_t samples)
             music_stop();
             if (wake_ptr() != nullptr) wake_ptr()->set_music_window(false);
         }
-        tts_request_cancel();
+        tts_abort_now();
         audio_hub_request_preempt(AUDIO_PRIO_PROMPT);
         return;
     }
@@ -948,7 +948,7 @@ static void handle_playback_command(const int16_t* pcm, size_t samples)
             }
         } else {
             ESP_LOGI(kTag, "【播放窗口】换一个（重新生成）");
-            tts_request_cancel();
+            tts_abort_now();
             audio_hub_request_preempt(AUDIO_PRIO_PROMPT);
             conv_submit_text("换一个");
         }
@@ -957,7 +957,7 @@ static void handle_playback_command(const int16_t* pcm, size_t samples)
     // 4) 按摩类指令（停止/暂停…）：先停播报，再正常下发主控
     if (cmd.find("\"cmd\":") != std::string::npos) {
         ESP_LOGI(kTag, "【播放窗口】按摩指令，先停播报 -> %s", cmd.c_str());
-        tts_request_cancel();
+        tts_abort_now();
         if (music_is_playing()) {
             music_stop();
             if (wake_ptr() != nullptr) wake_ptr()->set_music_window(false);
@@ -1159,7 +1159,7 @@ extern "C" void app_main(void)
                             music_stop();
                             wake.set_music_window(false);
                         }
-                        tts_request_cancel();
+                        tts_abort_now();
                         audio_hub_request_preempt(AUDIO_PRIO_PROMPT);   // 立刻掐断当前音频
                         return;
                     }
@@ -1172,7 +1172,7 @@ extern "C" void app_main(void)
                             }
                         } else {
                             ESP_LOGI(kTag, "【播放窗口】换一个（重新生成）");
-                            tts_request_cancel();
+                            tts_abort_now();
                             audio_hub_request_preempt(AUDIO_PRIO_PROMPT);   // 立刻掐断当前音频
                             conv_submit_text("换一个");
                         }
@@ -1181,7 +1181,7 @@ extern "C" void app_main(void)
                     // 4) 按摩类指令（停止/暂停…）：先停播报，再正常下发主控
                     if (local_cmd.find("\"cmd\":") != std::string::npos) {
                         ESP_LOGI(kTag, "【播放窗口】按摩指令，先停播报 -> %s", local_cmd.c_str());
-                        tts_request_cancel();
+                        tts_abort_now();
                         if (music_is_playing()) {
                             music_stop();
                             wake.set_music_window(false);
@@ -1597,7 +1597,7 @@ extern "C" void app_main(void)
         [](const char* version) {
             ESP_LOGW(kTag, "OTA 开始：停音乐/停播报/暂停语音（目标版本 %s）", version);
             music_stop();
-            tts_request_cancel();
+            tts_abort_now();
             audio_hub_request_preempt(AUDIO_PRIO_PROMPT);
             if (g_wake_ptr != nullptr) {
                 g_wake_ptr->set_music_window(false);

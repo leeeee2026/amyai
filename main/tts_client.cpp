@@ -946,3 +946,22 @@ bool tts_capture_end(const int16_t** out_pcm, size_t* out_samples, int* out_rate
     *out_rate = (s_cap.rate > 0) ? s_cap.rate : 24000;
     return true;
 }
+
+// 彻底中止播报：清管道 + **关闭音频流**（只 cancel 不关流的话，audio_hub 会一直
+// 认为"还在播"，后续播放叠在一起，听起来就是"语音乱了"）。打断时用这个。
+void tts_abort_now()
+{
+    tts_request_cancel();
+    if (s_pipe.lock != nullptr) {
+        xSemaphoreTake(s_pipe.lock, portMAX_DELAY);
+        s_pipe.head = s_pipe.tail = s_pipe.count = 0;
+        s_pipe.eos = true;                 // 让消费任务退出本轮
+        xSemaphoreGive(s_pipe.lock);
+    }
+    if (s_stream_open) {
+        audio_hub_stream_end();
+        s_stream_open = false;
+    }
+    tts_set_paused(false);
+    ESP_LOGW(kTag, "已强制中止播报（管道清空 + 音频流关闭 + 恢复录音）");
+}
