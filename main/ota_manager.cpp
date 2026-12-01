@@ -138,6 +138,7 @@ void do_download(const std::string& url)
     cfg.crt_bundle_attach = esp_crt_bundle_attach;
     cfg.timeout_ms        = 15000;
     cfg.keep_alive_enable = false;   // 大文件下载，不复用连接
+    cfg.buffer_size       = 4096;    // 单次读 4KB（默认 1KB，太碎）
 
     esp_https_ota_config_t ota_cfg = {};
     ota_cfg.http_config = &cfg;
@@ -155,7 +156,7 @@ void do_download(const std::string& url)
         s_image_size = static_cast<uint32_t>(total);
     }
     ESP_LOGI(kTag, "开始下载固件：%d 字节", total);
-
+    int since_yield = 0;
     while (true) {
         if (s_cancel_req) {
             ESP_LOGW(kTag, "用户取消，中止下载");
@@ -174,7 +175,12 @@ void do_download(const std::string& url)
             s_progress = static_cast<int>((static_cast<int64_t>(read) * 100) / total);
             if (s_progress > 99) s_progress = 99;
         }
-        vTaskDelay(pdMS_TO_TICKS(20));
+        // ★ 不要每次读都延时：之前每读 1KB 就睡 20ms，把速度锁死在 50KB/s。
+        //   现在每读约 16 次（≈64KB）才让出 1 个 tick，既不饿死其他任务也不拖慢下载。
+        if (++since_yield >= 16) {
+            since_yield = 0;
+            vTaskDelay(1);
+        }
     }
 
     if (err != ESP_OK) {
