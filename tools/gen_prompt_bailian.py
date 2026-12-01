@@ -159,7 +159,7 @@ def build(text, prefix, header_name, comment, key, rate=SPEECH_RATE):
 
 def main():
     key = api_key()
-    build("在的", "ZaiDe", "prompt_zai_de.h", "「在的」——唤醒应答（语速 1.0，尾部留足）", key, 1.0)
+    build("我在呢", "ZaiDe", "prompt_zai_de.h", "「我在呢」——唤醒应答（语速 1.0，尾部留足）", key, 1.0)
     build("让我想想", "Think", "prompt_thinking.h", "「让我想想」——需要新内容时先给个反馈", key, 0.9)
 
 
