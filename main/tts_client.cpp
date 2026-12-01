@@ -24,6 +24,50 @@ namespace {
 
 constexpr const char* kTag = "tts";
 
+// ---------------------------------------------------------------------------
+// 采集模式：只合成、不播放
+//   用途：控制类指令的回执要"等主控确认后再播"，所以先把语音合成好存起来。
+//   打开 s_cap.on 后，播放管道解出来的 PCM 会被塞进 s_cap 而不是送去喇叭。
+// ---------------------------------------------------------------------------
+struct Capture {
+    int16_t* buf = nullptr;
+    size_t   len = 0;          // 已有采样数
+    size_t   cap = 0;          // 容量（采样数）
+    int      rate = 0;
+    bool     on = false;
+    bool     tee = false;      // true = 边播边录；false = 只录不播
+};
+Capture s_cap;
+
+constexpr size_t kCapMaxSamples = 16000 * 10;   // 最多 10 秒
+
+void cap_append(const int16_t* pcm, size_t n, int rate)
+{
+    if (!s_cap.on || pcm == nullptr || n == 0) {
+        return;
+    }
+    if (s_cap.buf == nullptr) {
+        s_cap.cap = kCapMaxSamples;
+        s_cap.buf = static_cast<int16_t*>(
+            heap_caps_malloc(s_cap.cap * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (s_cap.buf == nullptr) {
+            s_cap.buf = static_cast<int16_t*>(malloc(s_cap.cap * sizeof(int16_t)));
+        }
+        if (s_cap.buf == nullptr) {
+            s_cap.cap = 0;
+            return;
+        }
+    }
+    if (s_cap.rate == 0) {
+        s_cap.rate = rate;
+    }
+    if (s_cap.len + n > s_cap.cap) {
+        n = s_cap.cap - s_cap.len;   // 超长截断（控制类回执都很短，不会到）
+    }
+    memcpy(s_cap.buf + s_cap.len, pcm, n * sizeof(int16_t));
+    s_cap.len += n;
+}
+
 // 百炼的接口（北京地域）
 constexpr const char* kTtsUrl =
     "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation";
@@ -176,9 +220,19 @@ void pipe_consumer(void*)
                 for (size_t i = 0; i < frames; ++i) {
                     mono[i] = mono[i * ch];
                 }
-                audio_hub_stream_write(mono, frames, rate);
+                if (s_cap.on) {
+                    cap_append(mono, frames, rate);
+                }
+                if (!s_cap.on || s_cap.tee) {
+                    audio_hub_stream_write(mono, frames, rate);
+                }
             } else {
-                audio_hub_stream_write(mono, bytes / 2, rate);
+                if (s_cap.on) {
+                    cap_append(mono, bytes / 2, rate);
+                }
+                if (!s_cap.on || s_cap.tee) {
+                    audio_hub_stream_write(mono, bytes / 2, rate);
+                }
             }
             s_pipe.inflight = s_pipe.inflight - 1;
             s_pipe.total += static_cast<int>(bytes);
@@ -821,4 +875,74 @@ bool tts_is_self_echo(const char* asr_text)
         }
     }
     return false;
+}
+
+// ---------------------------------------------------------------------------
+// 只合成、不播放：把 text 合成成 PCM 存进缓冲区，供上层缓存 / 延后播放。
+//
+// 用途：控制类指令（"轻一点""加大力度"）的回执语音是固定的，
+//       事先合成好，等主控确认后再播 —— 播报时机正确、且没有 TTS 延迟。
+//
+// 返回的 pcm 指向内部缓冲，下次调用会被覆盖，调用方需要自己拷贝。
+// ---------------------------------------------------------------------------
+bool tts_render(const std::string& text, const int16_t** out_pcm, size_t* out_samples, int* out_rate)
+{
+    if (out_pcm == nullptr || out_samples == nullptr || out_rate == nullptr) {
+        return false;
+    }
+    *out_pcm = nullptr;
+    *out_samples = 0;
+    *out_rate = 0;
+    if (text.empty()) {
+        return false;
+    }
+
+    s_cap.len = 0;
+    s_cap.rate = 0;
+    s_cap.on = true;
+
+    const bool ok = tts_speak(text, true);
+
+    // 等播放管道把这段解完（PCM 在消费任务里进采集缓冲）
+    s_pipe.eos = true;
+    const int64_t deadline = esp_timer_get_time() + 15LL * 1000 * 1000;
+    while ((s_pipe.count > 0 || s_pipe.inflight > 0) && esp_timer_get_time() < deadline) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    tts_flush();          // 关闭音频流、恢复录音（本次没有音频送去喇叭）
+    s_cap.on = false;
+
+    if (!ok || s_cap.len == 0) {
+        ESP_LOGW(kTag, "合成失败（采集到 %u 采样）", static_cast<unsigned>(s_cap.len));
+        return false;
+    }
+    *out_pcm = s_cap.buf;
+    *out_samples = s_cap.len;
+    *out_rate = (s_cap.rate > 0) ? s_cap.rate : 24000;
+    ESP_LOGI(kTag, "只合成：「%s」→ %u 采样 @%d Hz", text.c_str(),
+             static_cast<unsigned>(s_cap.len), *out_rate);
+    return true;
+}
+
+// 边播边录：开始
+void tts_capture_begin()
+{
+    s_cap.len = 0;
+    s_cap.rate = 0;
+    s_cap.tee = true;
+    s_cap.on = true;
+}
+
+// 边播边录：结束，取出录到的 PCM（指向内部缓冲，下次采集会覆盖）
+bool tts_capture_end(const int16_t** out_pcm, size_t* out_samples, int* out_rate)
+{
+    s_cap.on = false;
+    s_cap.tee = false;
+    if (out_pcm == nullptr || out_samples == nullptr || out_rate == nullptr || s_cap.len == 0) {
+        return false;
+    }
+    *out_pcm = s_cap.buf;
+    *out_samples = s_cap.len;
+    *out_rate = (s_cap.rate > 0) ? s_cap.rate : 24000;
+    return true;
 }

@@ -48,19 +48,19 @@ constexpr int kKeepAliveInterval = 30;
 constexpr int kKeepAliveCount    = 3;
 
 const char* kSystemPrompt = R"PROMPT(你是按摩椅语音助手。只输出一行 JSON，不要解释、不要 Markdown。
-reply 永远是第一个字段（系统要边生成边播报）。
+字段顺序固定：intent 第一个，reply 最后一个（系统边收边播，reply 在后不影响播报）。
 reply 里不要出现英文单引号或双引号，需要引号时用中文「」。
 
 【意图】
-控制按摩椅 -> {"reply":"确认语","intent":"control","cmd":...}（多动作用 "actions":[...]）
-闲聊问答 -> {"reply":"...","intent":"chat"}（不超过25字，口语，不反问）
-讲笑话/讲故事/介绍 -> {"reply":"...","intent":"chat"}（不超过80字，讲完就停，不要展开）
-问你能做什么 -> {"reply":"...","intent":"intro"}（不超过60字）
-用户明确要音乐/歌/曲时才用（没提音乐的一律 chat/unknown） -> {"reply":"","intent":"music","action":"play|stop|next","query":"...","query_py":"..."}（music 的 reply 必须为空字符串，直接执行不播报）
+控制按摩椅 -> {"intent":"control","cmd":...,"reply":"确认语"}（多动作用 "actions":[...]）
+闲聊问答 -> {"intent":"chat","reply":"..."}（不超过25字，口语，不反问）
+讲笑话/讲故事/介绍 -> {"intent":"chat","reply":"..."}（不超过80字，讲完就停，不要展开）
+问你能做什么 -> {"intent":"intro","reply":"..."}（不超过60字）
+用户明确要音乐/歌/曲时才用（没提音乐的一律 chat/unknown） -> {"intent":"music","action":"play|stop|next","query":"...","query_py":"...","reply":""}（music 的 reply 必须为空字符串，直接执行不播报）
   ★ query_py 是 query 的拼音：小写、不带声调、音节空格分隔（如 query="雨声" -> query_py="yu sheng"）。
     用户说的是哪种声音，就给出那个词的拼音；拿不准时按同音给拼音，设备会按拼音模糊匹配。
-不懂/无关 -> {"reply":"...","intent":"unknown"}
-用户让退出/退下/没事了/不用了 -> {"reply":"","intent":"sleep"}（回复由系统固定播报，reply 必须为空）
+不懂/无关 -> {"intent":"unknown","reply":"..."}
+用户让退出/退下/没事了/不用了 -> {"intent":"sleep","reply":""}（回复由系统固定播报，reply 必须为空）
 
 【控制指令】
 start/stop/pause/resume（这四个起停指令的 reply 必须是空字符串 ""，直接执行不播报）
@@ -86,19 +86,19 @@ query_status（状态查询输出 {"intent":"control","cmd":"query_status"}）
 - "放松一下/放松模式/来点放松的"用 set_program program:relax
 
 【示例】
-"脖子好酸" -> {"reply":"好的，按脖子","intent":"control","cmd":"set_zone","zones":["neck"]}
-"重一点" -> {"reply":"调重了一点","intent":"control","cmd":"adjust_intensity","delta":1}
-"太疼了" -> {"reply":"已经调轻了","intent":"control","cmd":"adjust_intensity","delta":-2}
-"腿抬高一点" -> {"reply":"腿托抬高一点","intent":"control","cmd":"adjust_leg_rest","delta":10}
-"腿按重一点" -> {"reply":"腿的力度调重了","intent":"control","cmd":"adjust_intensity","delta":1,"zones":["leg"]}
-"靠背放倒一点" -> {"reply":"靠背放低了","intent":"control","cmd":"adjust_recline","delta":-10}
-"放松一下" -> {"reply":"给你来个放松模式","intent":"control","cmd":"set_program","program":"relax"}
-"来个零重力" -> {"reply":"零重力开启","intent":"control","cmd":"set_zero_gravity","on":true}
-"你好" -> {"reply":"你好呀，我在呢。","intent":"chat"}
-"今天天气怎么样" -> {"reply":"我现在还查不到实时天气。","intent":"chat"}
-"你能干什么" -> {"reply":"我能帮你按按摩、调力度、开热敷。","intent":"intro"}
-"来点雨声" -> {"reply":"","intent":"music","action":"play","query":"雨声"}
-"帮我订机票" -> {"reply":"这个我还做不了。","intent":"unknown"}
+"脖子好酸" -> {"intent":"control","cmd":"set_zone","zones":["neck"],"reply":"好的，按脖子"}
+"重一点" -> {"intent":"control","cmd":"adjust_intensity","delta":1,"reply":"调重了一点"}
+"太疼了" -> {"intent":"control","cmd":"adjust_intensity","delta":-2,"reply":"已经调轻了"}
+"腿抬高一点" -> {"intent":"control","cmd":"adjust_leg_rest","delta":10,"reply":"腿托抬高一点"}
+"腿按重一点" -> {"intent":"control","cmd":"adjust_intensity","delta":1,"zones":["leg"],"reply":"腿的力度调重了"}
+"靠背放倒一点" -> {"intent":"control","cmd":"adjust_recline","delta":-10,"reply":"靠背放低了"}
+"放松一下" -> {"intent":"control","cmd":"set_program","program":"relax","reply":"给你来个放松模式"}
+"来个零重力" -> {"intent":"control","cmd":"set_zero_gravity","on":true,"reply":"零重力开启"}
+"你好" -> {"intent":"chat","reply":"你好呀，我在呢。"}
+"今天天气怎么样" -> {"intent":"chat","reply":"我现在还查不到实时天气。"}
+"你能干什么" -> {"intent":"intro","reply":"我能帮你按按摩、调力度、开热敷。"}
+"来点雨声" -> {"intent":"music","action":"play","query":"雨声","reply":""}
+"帮我订机票" -> {"intent":"unknown","reply":"这个我还做不了。"}
 )PROMPT";
 
 // 常驻状态：响应缓冲和复用的连接句柄
@@ -118,9 +118,76 @@ struct StreamCtx {
     size_t reply_begin = 0;     // "reply":" 之后的位置
     size_t emitted = 0;         // 已经回调出去的字符数
     bool reply_started = false;
+    bool intent_known = false;  // 已经在流里看到 intent 字段
+    char intent[24] = {0};
+    bool cmd_ready = false;     // 已经解析出完整指令（intent+cmd+参数）
+    char cmd[320] = {0};
     bool done = false;
     const std::function<void(const std::string&)>* cb = nullptr;
 };
+
+// 流式过程中最新解析到的 intent（未知时为空串）。
+// 用途：控制类指令的回执要"等主控确认后再播"，所以必须在播报前就知道这是 control。
+char s_stream_intent[24] = {0};
+char s_stream_cmd[320] = {0};
+
+// 看到 "reply":" 就说明它前面的 intent/cmd/参数已经收全了（提示词要求 reply 放最后）。
+// 把它前面的内容补个 } 解析出来，得到一条完整指令：{"intent":"control","cmd":"...","delta":-1}
+void scan_command(StreamCtx* ctx)
+{
+    if (ctx->cmd_ready) {
+        return;
+    }
+    const size_t p = ctx->content.find("\"reply\":\"");
+    if (p == std::string::npos) {
+        return;
+    }
+    std::string prefix = ctx->content.substr(0, p);
+    while (!prefix.empty() &&
+           (prefix.back() == ' ' || prefix.back() == ',' || prefix.back() == '\n' ||
+            prefix.back() == '\t' || prefix.back() == '\r')) {
+        prefix.pop_back();
+    }
+    if (prefix.size() < 2 || prefix.front() != '{') {
+        return;
+    }
+    prefix += "}";
+    cJSON* root = cJSON_Parse(prefix.c_str());
+    if (root == nullptr) {
+        return;
+    }
+    char* s = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (s == nullptr) {
+        return;
+    }
+    snprintf(ctx->cmd, sizeof(ctx->cmd), "%s", s);
+    snprintf(s_stream_cmd, sizeof(s_stream_cmd), "%s", s);
+    cJSON_free(s);
+    ctx->cmd_ready = true;
+}
+
+void scan_intent(StreamCtx* ctx)
+{
+    if (ctx->intent_known) {
+        return;
+    }
+    const std::string key = "\"intent\":\"";
+    const size_t p = ctx->content.find(key);
+    if (p == std::string::npos) {
+        return;
+    }
+    const size_t b = p + key.size();
+    const size_t e = ctx->content.find('"', b);
+    if (e == std::string::npos) {
+        return;                     // 还没收全，等下一个 chunk
+    }
+    const size_t n = std::min<size_t>(e - b, sizeof(ctx->intent) - 1);
+    std::memcpy(ctx->intent, ctx->content.data() + b, n);
+    ctx->intent[n] = '\0';
+    ctx->intent_known = true;
+    std::snprintf(s_stream_intent, sizeof(s_stream_intent), "%s", ctx->intent);
+}
 
 // 当前正在进行的流式请求上下文（复用连接时 user_data 固定为 nullptr，靠它传递）
 StreamCtx* s_cur_stream = nullptr;
@@ -216,6 +283,8 @@ esp_err_t stream_event(esp_http_client_event_t* evt)
         cJSON* c  = cJSON_GetObjectItem(d, "content");
         if (cJSON_IsString(c) && c->valuestring != nullptr) {
             ctx->content += c->valuestring;
+            scan_intent(ctx);
+            scan_command(ctx);
             emit_reply_delta(ctx);
         }
         cJSON_Delete(root);
@@ -610,6 +679,9 @@ std::string ask_llm_stream(const std::string& user_text,
         return {};
     }
 
+    s_stream_intent[0] = '\0';   // 新一轮请求：清掉上一轮的 intent 和指令
+    s_stream_cmd[0] = '\0';
+
     // ★ 先查缓存：同样的问法直接返回上次的结果，不请求大模型（省 1~2 秒 + 调用费）。
     //   匹配是精确匹配（规范化：去空白/标点），由 llm_cache 负责。
     {
@@ -753,4 +825,18 @@ void llm_reset_history()
 bool llm_wants_fresh_content(const std::string& text)
 {
     return wants_fresh_content(text);
+}
+
+// 流式过程中已解析到的 intent（未知时返回空串）。
+// 上层用它决定"这段回复要不要等主控确认后再播"。
+const char* llm_stream_intent()
+{
+    return s_stream_intent;
+}
+
+// 流式过程中解析出的完整指令 JSON（如 {"intent":"control","cmd":"adjust_intensity","delta":-1}）。
+// 在 reply 字段开始出现时就已经可用——上层据此立刻下发指令、查音频缓存。
+const char* llm_stream_command()
+{
+    return s_stream_cmd;
 }

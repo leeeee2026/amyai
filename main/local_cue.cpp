@@ -9,6 +9,7 @@
 #include "freertos/task.h"
 
 #include "audio_hub.h"
+#include "llm_cache.h"
 #include "wake_word.h"
 #include "prompt_hao_de.h"
 #include "prompt_hao_ok.h"
@@ -186,4 +187,59 @@ bool local_is_music_command(const std::string& text)
 void local_play_bye()
 {
     spawn_cue("bye", kPromptBye, kPromptByeLen, kPromptByeRate, 3072);
+}
+
+// ---------------------------------------------------------------------------
+// 单字指令
+//
+// 背景：云端 ASR 经常把"重一点"识别成"重"。单个字语义歧义大，
+// 交给大模型容易理解反（实测"重"→"已经调轻了"，方向完全相反）。
+// 按市面主流做法（低风险、可逆的操作直接执行，不反问）：
+//   命中 6 个按摩动作 → 本地直接下发指令 + 播报结果
+//   其它单字          → 回"没听清，请再说一次"
+// ---------------------------------------------------------------------------
+int local_single_char(const std::string& text, std::string* cmd, std::string* reply)
+{
+    // 先去空白和标点（复用缓存模块里的规范化：保留汉字与字母数字）
+    const std::string t = llm_cache_normalize(text);
+    if (t.empty()) {
+        return -1;
+    }
+    // 数 UTF-8 字符数（续字节 10xxxxxx 不算）
+    int chars = 0;
+    for (unsigned char c : t) {
+        if ((c & 0xC0) != 0x80) {
+            ++chars;
+        }
+    }
+    if (chars != 1) {
+        return -1;                    // 不是单字，正常走后续流程
+    }
+
+    struct Entry {
+        const char* word;
+        const char* cmd;
+        const char* reply;
+    };
+    // 只收按摩椅场景下"含义唯一"的字。大/小 有歧义（力度？音量？角度？），故意不收。
+    static const Entry kEntries[] = {
+        {"重", R"({"cmd":"adjust_intensity","delta":1})",  "已为您调重一点"},
+        {"轻", R"({"cmd":"adjust_intensity","delta":-1})", "已为您调轻一点"},
+        {"快", R"({"cmd":"adjust_speed","delta":1})",      "已为您加快"},
+        {"慢", R"({"cmd":"adjust_speed","delta":-1})",     "已为您放慢"},
+        {"停", R"({"cmd":"stop"})",                        "已为您停止按摩"},
+        {"热", R"({"cmd":"set_heat","on":true})",          "已为您打开热敷"},
+    };
+    for (const auto& e : kEntries) {
+        if (t == e.word) {
+            if (cmd != nullptr) {
+                *cmd = e.cmd;
+            }
+            if (reply != nullptr) {
+                *reply = e.reply;
+            }
+            return 1;
+        }
+    }
+    return 0;                         // 是单字，但不认识
 }

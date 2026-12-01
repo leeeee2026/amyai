@@ -1,4 +1,4 @@
-// amyai —— ESP32-S3 Wi-Fi 上网示例（C++）
+﻿// amyai —— ESP32-S3 Wi-Fi 上网示例（C++）
 //
 // 流程：NVS -> netif/event loop -> Wi-Fi STA -> 扫描或连接 -> 获取 IP -> DNS + HTTP 验证上网
 // 未配置 SSID 时会自动扫描附近网络并打印列表，方便直接照着填。
@@ -47,6 +47,7 @@
 #include "wake_word.h"
 #include "audio_hub.h"
 #include "device_cfg.h"
+#include "tts_cache.h"
 #include "web_portal.h"
 #include "ota_manager.h"
 #include "wifi_prov.h"
@@ -592,6 +593,159 @@ bool validate_obj(cJSON* o)
 
 }  // namespace
 
+// 用"指令内容"生成缓存 key：字段顺序固定，同一动作永远得到同一个 key，
+// 这样即使大模型的措辞变了，音频缓存也能命中。
+static std::string build_ctrl_key(const char* json)
+{
+    cJSON* root = cJSON_Parse(json);
+    if (root == nullptr) {
+        return std::string(json);
+    }
+    std::string k;
+    static const char* kFields[] = {"cmd", "delta", "level", "angle", "minutes",
+                                    "program", "mode", "on", "zones"};
+    for (const char* f : kFields) {
+        cJSON* v = cJSON_GetObjectItem(root, f);
+        if (v == nullptr) {
+            continue;
+        }
+        k += f;
+        k += '=';
+        if (cJSON_IsString(v)) {
+            k += v->valuestring;
+        } else if (cJSON_IsBool(v)) {
+            k += cJSON_IsTrue(v) ? "1" : "0";
+        } else if (cJSON_IsNumber(v)) {
+            k += std::to_string(static_cast<int>(v->valuedouble));
+        } else if (cJSON_IsArray(v)) {
+            for (int i = 0; i < cJSON_GetArraySize(v); ++i) {
+                cJSON* e = cJSON_GetArrayItem(v, i);
+                if (cJSON_IsString(e)) {
+                    k += e->valuestring;
+                    k += ',';
+                }
+            }
+        }
+        k += ';';
+    }
+    cJSON_Delete(root);
+    return k;
+}
+
+// 控制类指令的"统一回执话术"：同一动作永远同一句话，方便用同一份音频缓存。
+static std::string canonical_ctrl_reply(const char* json)
+{
+    cJSON* root = cJSON_Parse(json);
+    if (root == nullptr) {
+        return "好的，马上为您调整";
+    }
+    cJSON* c = cJSON_GetObjectItem(root, "cmd");
+    const std::string cmd = cJSON_IsString(c) ? c->valuestring : "";
+
+    auto num = [root](const char* k, int def) {
+        cJSON* v = cJSON_GetObjectItem(root, k);
+        return cJSON_IsNumber(v) ? static_cast<int>(v->valuedouble) : def;
+    };
+    auto on = [root](const char* k) {
+        cJSON* v = cJSON_GetObjectItem(root, k);
+        return cJSON_IsTrue(v);
+    };
+    auto zone_cn = [](const std::string& z) -> std::string {
+        if (z == "neck") return "颈部";
+        if (z == "shoulder") return "肩部";
+        if (z == "back") return "背部";
+        if (z == "waist") return "腰部";
+        if (z == "hip") return "臀部";
+        if (z == "leg") return "腿部";
+        if (z == "foot") return "脚部";
+        if (z == "arm") return "手臂";
+        if (z == "full") return "全身";
+        return "该";
+    };
+
+    std::string out;
+    if (cmd == "start") {
+        out = "已为您开始按摩";
+    } else if (cmd == "stop") {
+        out = "已为您停止按摩";
+    } else if (cmd == "pause") {
+        out = "已为您暂停";
+    } else if (cmd == "resume") {
+        out = "已为您继续";
+    } else if (cmd == "adjust_intensity") {
+        out = (num("delta", 1) >= 0) ? "已为您调重一点" : "已为您调轻一点";
+    } else if (cmd == "set_intensity") {
+        out = "力度已调到" + std::to_string(num("level", 3)) + "档";
+    } else if (cmd == "adjust_speed") {
+        out = (num("delta", 1) >= 0) ? "已为您加快" : "已为您放慢";
+    } else if (cmd == "set_speed") {
+        out = "速度已调到" + std::to_string(num("level", 2)) + "档";
+    } else if (cmd == "set_zone") {
+        std::string zone;
+        cJSON* z = cJSON_GetObjectItem(root, "zones");
+        if (cJSON_IsArray(z) && cJSON_GetArraySize(z) > 0) {
+            cJSON* e = cJSON_GetArrayItem(z, 0);
+            if (cJSON_IsString(e)) zone = e->valuestring;
+        } else {
+            cJSON* z1 = cJSON_GetObjectItem(root, "zone");
+            if (cJSON_IsString(z1)) zone = z1->valuestring;
+        }
+        out = "已为您切换到" + zone_cn(zone) + "部位";
+    } else if (cmd == "set_mode") {
+        out = "已为您切换手法";
+    } else if (cmd == "set_heat") {
+        out = on("on") ? "已为您打开热敷" : "已为您关闭热敷";
+    } else if (cmd == "set_zero_gravity") {
+        out = on("on") ? "已开启零重力" : "已关闭零重力";
+    } else if (cmd == "set_foot_roller") {
+        out = on("on") ? "已开启足底滚轮" : "已关闭足底滚轮";
+    } else if (cmd == "set_airbag") {
+        out = "气囊强度已调整";
+    } else if (cmd == "adjust_recline") {
+        out = (num("delta", 1) >= 0) ? "已为您升起靠背" : "已为您放低靠背";
+    } else if (cmd == "set_recline") {
+        out = "靠背角度已调整";
+    } else if (cmd == "adjust_leg_rest") {
+        out = (num("delta", 1) >= 0) ? "已为您抬起腿托" : "已为您放下腿托";
+    } else if (cmd == "set_leg_rest") {
+        out = "腿托角度已调整";
+    } else if (cmd == "set_time") {
+        out = "时长已设置";
+    } else if (cmd == "set_program") {
+        out = "已为您切换模式";
+    } else if (cmd == "query_status") {
+        out = "正在为您查询";
+    } else {
+        out = "好的，马上为您调整";
+    }
+    cJSON_Delete(root);
+    return out;
+}
+
+// 播放控制类回执：本地命令词命中和云端控制类共用同一份缓存（key = 指令内容）。
+// 命中 → 直接播 PCM；未命中 → 合成统一话术、存缓存、再播。
+static bool play_ctrl_reply(const std::string& cmd_json)
+{
+    const std::string key = build_ctrl_key(cmd_json.c_str());
+    const int16_t* pcm = nullptr;
+    size_t n = 0;
+    int rate = 0;
+
+    if (!tts_cache_get(key, &pcm, &n, &rate)) {
+        const std::string text = canonical_ctrl_reply(cmd_json.c_str());
+        if (!tts_render(text, &pcm, &n, &rate)) {
+            ESP_LOGW(kTag, "【回执】合成失败：%s", text.c_str());
+            return false;
+        }
+        tts_cache_put(key, pcm, n, rate);
+    }
+    ESP_LOGI(kTag, "【回执】key=%s", key.c_str());
+    wake_pause_listening(true);
+    audio_hub_play_pcm(pcm, n, rate, AUDIO_PRIO_PROMPT);
+    wake_pause_listening(false);
+    return true;
+}
+
 bool validate_command(const std::string& text)
 {
     cJSON* root = cJSON_Parse(text.c_str());
@@ -1058,12 +1212,15 @@ extern "C" void app_main(void)
                         wake.sleep_now();       // 停录音，等重新唤醒
                         return;
                     }
-                    local_play_ok();     // 「好的，马上为您调整」（延迟 500ms 播）
                     if (validate_command(local_cmd)) {
                         if (uart_link_send_command(local_cmd)) {
                             ESP_LOGI(kTag, "【本地】指令已下发主控: %s", local_cmd.c_str());
                         } else {
                             ESP_LOGW(kTag, "【本地】下发失败: %s", local_cmd.c_str());
+                        }
+                        // 回执：和云端控制类共用同一份音频缓存（key = 指令内容）
+                        if (!play_ctrl_reply(local_cmd)) {
+                            local_play_ok();   // 合成失败才退回本地 PCM
                         }
                     } else {
                         ESP_LOGW(kTag, "【本地】指令校验未通过: %s", local_cmd.c_str());
@@ -1170,6 +1327,33 @@ extern "C" void app_main(void)
                 return;
             }
 
+            // 1.6 单字指令本地直通：ASR 只出一个汉字时（"重一点"→"重"），
+            //     交给大模型容易理解反（实测"重"→"已经调轻了"）。
+            //     按主流做法直接执行低风险可逆动作，并播报结果；用户听错再纠正即可。
+            {
+                std::string sc_cmd;
+                std::string sc_reply;
+                const int sc = local_single_char(text, &sc_cmd, &sc_reply);
+                if (sc == 1) {
+                    ESP_LOGI(kTag, "【单字】「%s」→ %s（%s）", text.c_str(),
+                             sc_cmd.c_str(), sc_reply.c_str());
+                    if (validate_command(sc_cmd)) {
+                        if (!uart_link_send_command(sc_cmd)) {
+                            ESP_LOGW(kTag, "【单字】下发失败");
+                        }
+                    } else {
+                        ESP_LOGW(kTag, "【单字】指令校验未通过: %s", sc_cmd.c_str());
+                    }
+                    tts_speak(sc_reply);
+                    return;
+                }
+                if (sc == 0) {
+                    ESP_LOGI(kTag, "【单字】「%s」不认识，回没听清", text.c_str());
+                    tts_speak("没听清，请再说一次。");
+                    return;
+                }
+            }
+
             // 2.5 「控制类秒回」已按要求去掉：不再预先播「好的」，
             //     等大模型流式回复直接开口（少一次无谓的抢话和 AEC 干扰）
 
@@ -1182,13 +1366,48 @@ extern "C" void app_main(void)
             }
             const int64_t t_llm0 = esp_timer_get_time();
             int64_t t_first_delta_us = 0;
+
+            // ★ 控制类指令的"早下发 + 音频缓存"
+            //   提示词要求 reply 放最后，所以第一段文字到达时，intent/cmd/参数已经收全：
+            //     ① 立刻把指令下发给主控（比等整段回复生成完早约 1 秒）
+            //     ② 用指令做 key 查音频缓存：命中 → 不播 TTS，直接播缓存 PCM（0 延迟）
+            //                                未命中 → 照常流式播，同时把这遍音频录下来存缓存
+            //   指令下发失败时不播"已为您…"，改播"指令没送到"。
+            bool ctrl_mode = false;
+            bool ctrl_ack  = false;
+            std::string ctrl_cmd;
+
             reply_player_begin();
             const std::string reply = ask_llm_stream(
-                text, [&t_first_delta_us](const std::string& delta) {
+                text, [&](const std::string& delta) {
                     if (t_first_delta_us == 0) {
                         t_first_delta_us = esp_timer_get_time();   // 第一段文字到达时间
                     }
-                    reply_player_feed(delta);   // 切句 + 抖动缓冲 + 送 TTS
+                    if (!ctrl_mode) {
+                        const char* intent = llm_stream_intent();
+                        const char* cmd = llm_stream_command();
+                        if (intent != nullptr && std::strcmp(intent, "control") == 0 &&
+                            cmd != nullptr && cmd[0] != '\0' &&
+                            std::strstr(cmd, "\"actions\"") == nullptr) {   // 多动作走原来的路径
+                            ctrl_mode = true;
+                            ctrl_cmd = cmd;
+#if CONFIG_AMYAI_CMD_WAIT_ACK
+                            ctrl_ack = validate_command(cmd) && uart_link_send_command(cmd);
+#else
+                            // 没接主控时：发出去就算成功，不等 ACK
+                            ctrl_ack = validate_command(cmd);
+                            if (ctrl_ack) {
+                                uart_link_send_notify(cmd);
+                            }
+#endif
+                            ESP_LOGI(kTag, "【控制】提前下发（%s）：%s",
+                                     ctrl_ack ? "ok" : "失败", cmd);
+                        }
+                    }
+                    // 控制类：回执统一走本地缓存（不复用模型这句话），这里丢弃流式文字
+                    if (!ctrl_mode) {
+                        reply_player_feed(delta);
+                    }
                 });
             // 首字延迟：从发起请求到第一段文字到达（这才是流式的收益点）
             // 如果没有回调过，说明一次就返回了整段（模型很快或没走流式）
@@ -1197,6 +1416,17 @@ extern "C" void app_main(void)
                                             : -1;
             reply_player_finish();
             const int64_t t_llm = (esp_timer_get_time() - t_llm0) / 1000;
+
+            // ---- 控制类：指令已经提前下发，这里只播统回执（本地缓存） ----
+            if (ctrl_mode) {
+                if (!ctrl_ack) {
+                    tts_speak("指令没送到。");
+                } else if (!play_ctrl_reply(ctrl_cmd)) {
+                    local_play_ok();
+                }
+                tts_cache_log_stats();
+                return;
+            }
             ESP_LOGI(kTag, "[耗时] ASR=%lld ms, LLM首字=%lld ms, LLM收完=%lld ms, 录音结束→LLM完成=%lld ms",
                      static_cast<long long>(t_asr), static_cast<long long>(t_llm_begin),
                      static_cast<long long>(t_llm),

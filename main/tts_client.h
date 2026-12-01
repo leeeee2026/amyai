@@ -24,6 +24,16 @@ void tts_init();
 // 返回 false 表示这一段的合成失败。
 bool tts_speak(const std::string& text, bool last_segment = true);
 
+// 只合成、不播放：把 text 合成成 PCM 放进内部缓冲，供上层缓存或延后播放。
+// 用途：控制类指令回执——先合成好，等主控确认后再播（播报时机正确、无 TTS 延迟）。
+// 返回的 pcm 指向内部缓冲，下次调用会被覆盖，调用方需自行拷贝。
+bool tts_render(const std::string& text, const int16_t** out_pcm, size_t* out_samples, int* out_rate);
+
+// 边播边录：正常播报的同时把 PCM 抄一份，供上层存进指令音频缓存。
+// 用法：tts_capture_begin() → 正常 tts_speak() → 播完后 tts_capture_end()
+void tts_capture_begin();
+bool tts_capture_end(const int16_t** out_pcm, size_t* out_samples, int* out_rate);
+
 // 把管道里剩余的音频播完并关闭音频流。
 // 连续用 tts_speak(..., false) 预取之后，必须调用一次本函数收尾。
 void tts_flush();

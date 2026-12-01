@@ -33,6 +33,15 @@ menu "Amyai 配置"
 
             关掉则所有请求都复用连接（最省延迟，但笑话可能重复）。
 
+    config AMYAI_CMD_WAIT_ACK
+        bool "控制指令等主控确认后再播回执"
+        default n
+        help
+            打开后：控制类指令（力度/速度/部位…）下发后要等主控 ACK 确认，
+            确认成功才播报回执；失败则播"指令没送到"。
+
+            没接主控时请保持关闭：指令照常下发（不等待），直接播回执。
+
     config AMYAI_OTA_MANIFEST_URL
         string "OTA 版本清单地址"
         default "http://192.168.5.6:8000/fw/manifest.json"

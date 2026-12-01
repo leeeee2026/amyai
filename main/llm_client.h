@@ -19,3 +19,11 @@ void llm_reset_history();
 // 这类请求会新建连接（见 CONFIG_AMYAI_LLM_FRESH_NEW_CONN），
 // 上层可以先播一句「让我想想」降低等待焦虑。
 bool llm_wants_fresh_content(const std::string& text);
+
+// 流式过程中已解析到的 intent（"control"/"chat"/...；还没解析到返回空串）。
+// 上层据此决定：控制类指令的回复先不播，等主控确认后再播本地缓存的语音。
+const char* llm_stream_intent();
+
+// 流式过程中解析出的完整指令 JSON（带 cmd/参数，不含 reply）。
+// reply 字段一出现它就可用了 —— 所以能在"第一段文字到达时"立刻下发指令。
+const char* llm_stream_command();
