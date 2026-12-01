@@ -89,12 +89,15 @@ def resample(x, sr_in, sr_out):
 
 
 def trim_silence(x, sr, db):
+    """裁掉首尾静音。尾部要多留一点：语速快时最后一个字（比如「在的」的「的」）
+    能量衰减很快，只留 25ms 会把尾音削掉，听起来像被截断。"""
     thresh = 10.0 ** (db / 20.0) * np.max(np.abs(x))
     loud = np.flatnonzero(np.abs(x) > thresh)
     if len(loud) == 0:
         return x
-    pad = int(sr * 0.025)
-    return x[max(0, loud[0] - pad):min(len(x), loud[-1] + pad)]
+    pad_head = int(sr * 0.025)    # 开头留 25ms
+    pad_tail = int(sr * 0.120)    # 结尾留 120ms，保住尾音
+    return x[max(0, loud[0] - pad_head):min(len(x), loud[-1] + pad_tail)]
 
 
 def fade(x, sr, ms):
@@ -142,11 +145,21 @@ def build(text, prefix, header_name, comment, key, rate=SPEECH_RATE):
         x = x / peak * PEAK
     pcm = np.clip(np.round(x * 32767.0), -32768, 32767).astype(np.int16)
     write_header(os.path.join(HOME, "main", header_name), prefix, pcm, OUT_RATE, text, comment)
+    # 同时输出 WAV 预览，方便在电脑上先试听
+    prev_dir = os.path.join(HOME, "tools", "prompt_preview")
+    os.makedirs(prev_dir, exist_ok=True)
+    wav_path = os.path.join(prev_dir, f"{prefix}_{text}.wav")
+    with wave.open(wav_path, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(OUT_RATE)
+        w.writeframes(pcm.tobytes())
+    print(f"  预览：{wav_path}")
 
 
 def main():
     key = api_key()
-    build("在的", "ZaiDe", "prompt_zai_de.h", "「在的」——唤醒应答（语速 1.0，要快）", key, 1.1)
+    build("在的", "ZaiDe", "prompt_zai_de.h", "「在的」——唤醒应答（语速 1.0，尾部留足）", key, 1.0)
     build("让我想想", "Think", "prompt_thinking.h", "「让我想想」——需要新内容时先给个反馈", key, 0.9)
 
 
