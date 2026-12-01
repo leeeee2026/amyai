@@ -1217,7 +1217,14 @@ extern "C" void app_main(void)
                         return;
                     }
                     if (validate_command(local_cmd)) {
-                        if (uart_link_send_command(local_cmd)) {
+#if CONFIG_AMYAI_CMD_WAIT_ACK
+                        const bool sent_ok = uart_link_send_command(local_cmd);
+#else
+                        // 没接主控时不等 ACK（否则每条指令都要等 1 秒超时）
+                        uart_link_send_notify(local_cmd);
+                        const bool sent_ok = true;
+#endif
+                        if (sent_ok) {
                             ESP_LOGI(kTag, "【本地】指令已下发主控: %s", local_cmd.c_str());
                         } else {
                             ESP_LOGW(kTag, "【本地】下发失败: %s", local_cmd.c_str());
