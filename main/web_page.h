@@ -158,8 +158,13 @@ body::before{content:"";position:fixed;inset:0;pointer-events:none;
 .otarow{display:flex;justify-content:space-between;align-items:center;font-size:13.5px;margin-bottom:9px}
 .otarow>span{color:#8B96AB}
 .otarow>b{color:#E6EDF7;font-weight:600;font-variant-numeric:tabular-nums}
-.otabtns{display:flex;flex-wrap:wrap;gap:10px;margin-top:12px}
+.otabtns{display:flex;flex-wrap:wrap;gap:10px;margin-top:12px;align-items:stretch}
 .otabtns .btn{flex:1 1 30%;min-width:92px;width:auto;height:44px;font-size:14px;padding:0 4px;white-space:nowrap;letter-spacing:0}
+/* 页面里有一条给配网页用的 .btn.primary{height:46px;margin-top:15px}，
+   特异性相同会串到这里，让"更新"按钮比另外两个高 2px、往下偏 15px。
+   这里用 .otabtns .btn.xxx 把它压回去。 */
+.otabtns .btn.primary,.otabtns .btn.soft,.otabtns .btn.danger{
+  height:44px;margin-top:0;font-size:14px;letter-spacing:0;line-height:44px;padding:0 4px}
 .otabtns .btn[disabled]{opacity:.38;cursor:not-allowed}
 
 /* 扫描结果列表 */
