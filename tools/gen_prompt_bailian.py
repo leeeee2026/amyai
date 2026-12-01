@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
 用百炼 qwen3-tts（Cherry 音色）重新生成本地提示音，和在线回复音色统一。
@@ -42,11 +42,11 @@ def api_key():
     sys.exit("sdkconfig 里没有 CONFIG_AMYAI_TTS_API_KEY")
 
 
-def synth(text, key):
+def synth(text, key, rate=SPEECH_RATE):
     body = {
         "model": MODEL,
         "input": {"text": text, "voice": VOICE, "language_type": "Chinese"},
-        "parameters": {"speech_rate": SPEECH_RATE},
+        "parameters": {"speech_rate": rate},
     }
     req = urllib.request.Request(
         URL,
@@ -129,9 +129,9 @@ def write_header(path, prefix, pcm, sr, text, comment):
     print(f"  已写入 {os.path.basename(path)}：{len(pcm)} 采样 @{sr}Hz（{len(pcm)/sr:.2f}s）")
 
 
-def build(text, prefix, header_name, comment, key):
+def build(text, prefix, header_name, comment, key, rate=SPEECH_RATE):
     print(f"合成「{text}」…")
-    wav = synth(text, key)
+    wav = synth(text, key, rate)
     x, sr = to_pcm(wav)
     print(f"  原始：{len(x)} 采样 @{sr}Hz")
     x = resample(x, sr, OUT_RATE)
@@ -146,8 +146,8 @@ def build(text, prefix, header_name, comment, key):
 
 def main():
     key = api_key()
-    build("在的", "ZaiDe", "prompt_zai_de.h", "「在的」——唤醒应答", key)
-    build("让我想想", "Think", "prompt_thinking.h", "「让我想想」——需要新内容时先给个反馈", key)
+    build("在的", "ZaiDe", "prompt_zai_de.h", "「在的」——唤醒应答（语速 1.0，要快）", key, 1.1)
+    build("让我想想", "Think", "prompt_thinking.h", "「让我想想」——需要新内容时先给个反馈", key, 0.9)
 
 
 if __name__ == "__main__":
