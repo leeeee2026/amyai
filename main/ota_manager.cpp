@@ -191,6 +191,15 @@ void do_download(const std::string& url)
         s_image_size = static_cast<uint32_t>(total);
     }
     ESP_LOGI(kTag, "开始下载固件：%d 字节", total);
+    // 诊断：把当前信号强度和链路情况打出来，方便判断"慢"是不是信号问题
+    {
+        wifi_ap_record_t ap = {};
+        if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+            ESP_LOGI(kTag, "下载时 Wi-Fi：SSID=%s RSSI=%d dBm 信道=%d",
+                     reinterpret_cast<const char*>(ap.ssid), ap.rssi, ap.primary);
+        }
+    }
+    const int64_t dl_t0 = esp_timer_get_time();
     int since_yield = 0;
     int64_t last_sample_us = esp_timer_get_time();
     int     last_sample_bytes = 0;
@@ -265,6 +274,12 @@ void do_download(const std::string& url)
     s_progress = 100;
     s_state = OTA_READY;
     set_message("升级完成，正在重启…");
+    {
+        const int64_t dt_ms = (esp_timer_get_time() - dl_t0) / 1000;
+        const int kbps = (dt_ms > 0) ? static_cast<int>((static_cast<int64_t>(total) * 1000 / 1024) / dt_ms) : 0;
+        ESP_LOGI(kTag, "下载完成：%d 字节 / %lld ms，平均 %d KB/s", total,
+                 static_cast<long long>(dt_ms), kbps);
+    }
     ESP_LOGI(kTag, "升级完成，2 秒后重启");
     vTaskDelay(pdMS_TO_TICKS(2000));
     esp_restart();

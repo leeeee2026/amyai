@@ -1,4 +1,4 @@
-﻿// amyai —— ESP32-S3 Wi-Fi 上网示例（C++）
+// amyai —— ESP32-S3 Wi-Fi 上网示例（C++）
 //
 // 流程：NVS -> netif/event loop -> Wi-Fi STA -> 扫描或连接 -> 获取 IP -> DNS + HTTP 验证上网
 // 未配置 SSID 时会自动扫描附近网络并打印列表，方便直接照着填。
@@ -199,6 +199,10 @@ void WifiStation::start()
 
     // 关闭省电模式，降低延迟
     esp_wifi_set_ps(WIFI_PS_NONE);
+
+    // 发射功率拉到最大（单位 0.25dBm，80 = 20dBm）：
+    // 信号弱时主要靠这一点提升上行 ACK 的成功率
+    esp_wifi_set_max_tx_power(80);
 
     // ★ 断线守护任务：一次创建，长期运行。
     //   设备放在客厅，路由器重启/信号抖动很常见，必须能自己缓过来。
