@@ -32,7 +32,7 @@ SDKCONFIG = os.path.join(HOME, "sdkconfig")
 PEAK = 0.85
 FADE_MS = 8
 TRIM_DB = -32
-OUT_RATE = 16000            # 固件硬件采样率：直接给 16k，避免设备端线性插值重采样产生混叠
+OUT_RATE = 24000            # 和 TTS 回复一致：设备端已加抗混叠，走同一条重采样路径，音色才统一
 
 
 def api_key():
