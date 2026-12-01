@@ -1347,6 +1347,32 @@ extern "C" void app_main(void)
         });
     // 播放窗口（音乐/TTS 播放中）录到的指令：在唤醒任务里同步处理
     wake.set_playback_cmd(handle_playback_command);
+
+    // ★ 升级期间全停（参考主流做法：带机械动作的产品升级前必须停业务）
+    //   开始：停音乐、停播报、暂停语音监听、通知主控"我要升级了"
+    //   结束（取消/失败）：恢复语音监听
+    //   升级成功会直接重启，不回调 end
+    ota_set_lifecycle_hook(
+        [](const char* version) {
+            ESP_LOGW(kTag, "OTA 开始：停音乐/停播报/暂停语音（目标版本 %s）", version);
+            music_stop();
+            tts_request_cancel();
+            audio_hub_request_preempt(AUDIO_PRIO_PROMPT);
+            if (g_wake_ptr != nullptr) {
+                g_wake_ptr->set_music_window(false);
+                g_wake_ptr->set_enabled(false);      // 升级期间不监听
+            }
+            // 通知主控：升级期间心跳会中断，请勿按"失联"处理
+            uart_link_send_notify(
+                std::string("{\"cmd\":\"notice\",\"event\":\"ota_begin\",\"version\":\"") + version + "\"}");
+        },
+        []() {
+            ESP_LOGW(kTag, "OTA 已取消/失败：恢复语音监听");
+            if (g_wake_ptr != nullptr) {
+                g_wake_ptr->set_enabled(true);
+            }
+            uart_link_send_notify("{\"cmd\":\"notice\",\"event\":\"ota_end\"}");
+        });
     // ★ 离线命令词识别（MultiNet）：放到独立任务里延迟初始化。
     //   原因：MultiNet 加载模型要 1.5~2 秒，如果放在唤醒监听启动的同一个上下文里跑，
     //   会把 I2S 读取堵住，麦克风直接断流重启。延迟到系统稳定后再建。

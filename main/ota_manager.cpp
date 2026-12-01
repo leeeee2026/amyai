@@ -44,6 +44,24 @@ volatile int      s_pending_cmd = CMD_NONE;
 // 正在下载时的句柄（取消时要用）
 esp_https_ota_handle_t s_ota_handle = nullptr;
 
+// 升级生命周期回调（由 main 注册）
+void (*s_begin_hook)(const char* version) = nullptr;
+void (*s_end_hook)(void) = nullptr;
+
+void lifecycle_begin()
+{
+    if (s_begin_hook != nullptr) {
+        s_begin_hook(s_latest);
+    }
+}
+
+void lifecycle_end()
+{
+    if (s_end_hook != nullptr) {
+        s_end_hook();
+    }
+}
+
 void set_message(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 void set_message(const char* fmt, ...)
 {
@@ -133,6 +151,9 @@ void do_download(const std::string& url)
     s_progress = 0;
     s_cancel_req = false;
 
+    // ★ 升级期间全停：停音乐/播报、暂停语音监听、通知主控（由 main 注册的回调实现）
+    lifecycle_begin();
+
     esp_http_client_config_t cfg = {};
     cfg.url               = url.c_str();
     cfg.crt_bundle_attach = esp_crt_bundle_attach;
@@ -148,6 +169,7 @@ void do_download(const std::string& url)
         set_message("开始下载失败（%s）", esp_err_to_name(err));
         s_state = OTA_ERROR;
         s_ota_handle = nullptr;
+        lifecycle_end();
         return;
     }
 
@@ -164,6 +186,7 @@ void do_download(const std::string& url)
             s_ota_handle = nullptr;
             s_state = OTA_CANCELLED;
             set_message("已取消");
+            lifecycle_end();
             return;
         }
         err = esp_https_ota_perform(s_ota_handle);
@@ -189,6 +212,7 @@ void do_download(const std::string& url)
         esp_https_ota_abort(s_ota_handle);
         s_ota_handle = nullptr;
         s_state = OTA_ERROR;
+        lifecycle_end();
         return;
     }
     if (!esp_https_ota_is_complete_data_received(s_ota_handle)) {
@@ -196,6 +220,7 @@ void do_download(const std::string& url)
         esp_https_ota_abort(s_ota_handle);
         s_ota_handle = nullptr;
         s_state = OTA_ERROR;
+        lifecycle_end();
         return;
     }
 
@@ -205,6 +230,7 @@ void do_download(const std::string& url)
         ESP_LOGE(kTag, "固件校验/写入失败：%s", esp_err_to_name(err));
         set_message("固件校验失败（%s）", esp_err_to_name(err));
         s_state = OTA_ERROR;
+        lifecycle_end();
         return;
     }
 
@@ -309,6 +335,12 @@ int         ota_progress()        { return s_progress; }
 void ota_request_check()  { post_cmd(CMD_CHECK); }
 void ota_request_start()  { post_cmd(CMD_START); }
 void ota_request_cancel() { post_cmd(CMD_CANCEL); }
+
+void ota_set_lifecycle_hook(void (*on_begin)(const char* version), void (*on_end)(void))
+{
+    s_begin_hook = on_begin;
+    s_end_hook = on_end;
+}
 
 void ota_mark_valid_if_pending()
 {

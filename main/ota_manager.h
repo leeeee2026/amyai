@@ -41,6 +41,11 @@ void ota_request_check();
 void ota_request_start();
 void ota_request_cancel();
 
+// 生命周期回调：下载开始前 / 未升级就结束（取消或失败）时调用。
+// main 用它做"升级期间全停"：停音乐、停播报、暂停语音、通知主控；
+// 结束（取消/失败）时恢复语音。升级成功会直接重启，不会回调 end。
+void ota_set_lifecycle_hook(void (*on_begin)(const char* version), void (*on_end)(void));
+
 int ota_state();                     // OtaState
 int ota_progress();                  // 0~100
 
