@@ -38,6 +38,7 @@ static const LocalCmdEntry kLocalCmds[] = {
     {5, "li dao da dian", "力道大点", R"({"cmd":"adjust_intensity","delta":1})"},
     {6, "zai zhong yi dian", "再重一点", R"({"cmd":"adjust_intensity","delta":2})"},
     {6, "jia da li du", "加大力度", R"({"cmd":"adjust_intensity","delta":2})"},
+    {6, "jia da", "加大", R"({"cmd":"adjust_intensity","delta":2})"},
     {6, "zai da dian", "再大点", R"({"cmd":"adjust_intensity","delta":2})"},
     {7, "qing yi dian", "轻一点", R"({"cmd":"adjust_intensity","delta":-1})"},
     {7, "shao wei qing yi dian", "稍微轻一点", R"({"cmd":"adjust_intensity","delta":-1})"},

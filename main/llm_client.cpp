@@ -13,6 +13,7 @@
 #include <string>
 
 #include "cJSON.h"
+#include "llm_cache.h"
 #include "tts_client.h"
 #include "esp_crt_bundle.h"
 #include "esp_err.h"
@@ -278,6 +279,66 @@ bool wants_fresh_content(const std::string& text)
     return false;
 }
 
+// 这条回复值不值得缓存。
+// 不缓存：笑话/故事（要每次不同）、音乐（依赖曲库）、状态查询（依赖实时状态）、
+//         退出（涉及状态切换）、reply 为空的、**不是合法 JSON 的**。
+bool cacheable_reply(const std::string& user_text, const std::string& json)
+{
+    if (json.empty() || json.size() > 600) {
+        return false;
+    }
+    if (wants_fresh_content(user_text)) {
+        return false;
+    }
+    if (json.find("\"intent\":\"music\"") != std::string::npos ||
+        json.find("\"intent\":\"sleep\"") != std::string::npos ||
+        json.find("query_status") != std::string::npos) {
+        return false;
+    }
+    // ★ 必须能解析出 reply 才缓存：模型偶尔会把结果包在 ```json 围栏里，
+    //   或者被 max_tokens 截断成半截 JSON。这种存进去，下次命中就播错东西。
+    cJSON* r = cJSON_Parse(json.c_str());
+    if (r == nullptr) {
+        ESP_LOGW(kTag, "回复不是合法 JSON，不缓存");
+        return false;
+    }
+    cJSON* rep = cJSON_GetObjectItem(r, "reply");
+    const bool has_reply = cJSON_IsString(rep) && rep->valuestring != nullptr &&
+                           rep->valuestring[0] != '\0';
+    cJSON_Delete(r);
+    return has_reply;
+}
+
+// 模型偶尔会把整个回复套进 Markdown 代码围栏（```json ... ```），
+// 直接解析会失败（日志里的"模型返回不是合法 JSON"就是这么来的）。
+void strip_code_fence(std::string& s)
+{
+    // 去掉首尾空白
+    size_t b = 0;
+    while (b < s.size() && (s[b] == ' ' || s[b] == '\n' || s[b] == '\r' || s[b] == '\t')) {
+        ++b;
+    }
+    if (b > 0) {
+        s.erase(0, b);
+    }
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\n' || s.back() == '\r' || s.back() == '\t')) {
+        s.pop_back();
+    }
+    // 开头的 ``` 或 ```json
+    if (s.rfind("```", 0) == 0) {
+        const size_t nl = s.find('\n');
+        s.erase(0, (nl == std::string::npos) ? s.size() : nl + 1);
+    }
+    // 结尾的 ```
+    const size_t tail = s.rfind("```");
+    if (tail != std::string::npos && tail + 3 >= s.size() - 3) {
+        s.erase(tail);
+    }
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\n' || s.back() == '\r')) {
+        s.pop_back();
+    }
+}
+
 // 把最近一轮对话写进历史（和 ask_llm 的行为保持一致）
 void push_history(const std::string& user_text, const std::string& reply)
 {
@@ -507,7 +568,8 @@ std::string ask_llm(const std::string& user_text)
         return {};
     }
 
-    const std::string reply = extract_content(g_response);
+    std::string reply = extract_content(g_response);
+    strip_code_fence(reply);          // 剥掉模型偶发的 ```json 围栏
 
     // ★ 记录本轮对话，供下一句参考（只保留最近 3 轮）
     if (!reply.empty()) {
@@ -546,6 +608,23 @@ std::string ask_llm_stream(const std::string& user_text,
     if (api_key == nullptr || api_key[0] == '\0') {
         ESP_LOGE(kTag, "没有配置 API Key");
         return {};
+    }
+
+    // ★ 先查缓存：同样的问法直接返回上次的结果，不请求大模型（省 1~2 秒 + 调用费）。
+    //   匹配是精确匹配（规范化：去空白/标点），由 llm_cache 负责。
+    {
+        std::string cached;
+        if (llm_cache_get(user_text, &cached)) {
+            cJSON* r = cJSON_Parse(cached.c_str());
+            if (r != nullptr) {
+                cJSON* rep = cJSON_GetObjectItem(r, "reply");
+                if (cJSON_IsString(rep) && rep->valuestring != nullptr && rep->valuestring[0] != '\0') {
+                    on_delta(rep->valuestring);   // 一次性喂给播报流水线（内部会切句）
+                }
+                cJSON_Delete(r);
+            }
+            return cached;
+        }
     }
 
     // ---- 组装请求体（和 ask_llm 一样，只多一个 stream:true）----
@@ -650,7 +729,14 @@ std::string ask_llm_stream(const std::string& user_text,
         return {};
     }
 
+    // ★ 模型偶尔会套 Markdown 代码围栏，先剥掉再交给上层解析/缓存
+    strip_code_fence(ctx.content);
     push_history(user_text, ctx.content);
+
+    // ★ 值得复用的回复写进缓存（控制指令、固定问答；笑话/音乐/状态查询不缓存）
+    if (cacheable_reply(user_text, ctx.content)) {
+        llm_cache_put(user_text, ctx.content);
+    }
     return ctx.content;
 }
 
