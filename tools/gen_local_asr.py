@@ -31,10 +31,11 @@ PINYIN_RE = re.compile(r"^[a-z]+( [a-z]+)*$")
 
 
 def load_pinyin():
+    """返回 lazy_pinyin；没装 pypinyin 时返回 None（只要表格里的拼音都填了就还能用）。"""
     try:
         from pypinyin import lazy_pinyin
     except ImportError:
-        sys.exit("缺少依赖：pip install pypinyin")
+        return None
     return lazy_pinyin
 
 
@@ -131,6 +132,8 @@ def main():
     filled = 0
     for r in rows:
         if not r["pinyin"]:
+            if lazy_pinyin is None:
+                sys.exit("有行的拼音为空，且未安装 pypinyin（pip install pypinyin）")
             r["pinyin"] = " ".join(lazy_pinyin(r["cn"]))
             filled += 1
 
@@ -150,6 +153,12 @@ def main():
         if len(r["pinyin"].split()) > 8:
             warnings.append("第 %d 行「%s」拼音较长（%d 个音节），识别率可能下降"
                             % (i, r["cn"], len(r["pinyin"].split())))
+        # ★ 单音节短语一律不收：MultiNet 对单字（如「停」）的置信度常在 0.4~0.5 徘徊，
+        #   紧贴判定阈值，会时灵时不灵。用「停下」「停下来」这类双音节说法更稳。
+        if len(r["pinyin"].split()) < 2:
+            errors.append("第 %d 行「%s」是单音节（%r）：至少要有 2 个音节，"
+                          "否则识别忽灵忽不灵（换成「停下」「关掉」这类）"
+                          % (i, r["cn"], r["pinyin"]))
         if r["pinyin"] in seen_pinyin:
             errors.append("拼音重复：「%s」和「%s」都是 %r"
                           % (seen_pinyin[r["pinyin"]], r["cn"], r["pinyin"]))
