@@ -15,6 +15,7 @@
 #include "esp_ota_ops.h"
 #include "esp_system.h"
 #include "esp_timer.h"
+#include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -156,6 +157,13 @@ void do_download(const std::string& url)
     // ★ 升级期间全停：停音乐/播报、暂停语音监听、通知主控（由 main 注册的回调实现）
     lifecycle_begin();
 
+    // ★ 关掉 Wi-Fi 省电模式：省电时设备会周期性睡眠，大文件下载吞吐会被压到几十 KB/s
+    //   （实测 RSSI -74dBm 时尤其明显）。下载完/失败后恢复。
+    wifi_ps_type_t old_ps = WIFI_PS_MIN_MODEM;
+    const bool ps_saved = (esp_wifi_get_ps(&old_ps) == ESP_OK);
+    esp_wifi_set_ps(WIFI_PS_NONE);
+    ESP_LOGI(kTag, "已关闭 Wi-Fi 省电模式（原值 %d），下载结束恢复", static_cast<int>(old_ps));
+
     esp_http_client_config_t cfg = {};
     cfg.url               = url.c_str();
     cfg.crt_bundle_attach = esp_crt_bundle_attach;
@@ -171,6 +179,7 @@ void do_download(const std::string& url)
         set_message("开始下载失败（%s）", esp_err_to_name(err));
         s_state = OTA_ERROR;
         s_ota_handle = nullptr;
+        if (ps_saved) { esp_wifi_set_ps(old_ps); }
         lifecycle_end();
         return;
     }
@@ -190,7 +199,8 @@ void do_download(const std::string& url)
             s_ota_handle = nullptr;
             s_state = OTA_CANCELLED;
             set_message("已取消");
-            lifecycle_end();
+            if (ps_saved) { esp_wifi_set_ps(old_ps); }
+        lifecycle_end();
             return;
         }
         err = esp_https_ota_perform(s_ota_handle);
@@ -225,6 +235,7 @@ void do_download(const std::string& url)
         esp_https_ota_abort(s_ota_handle);
         s_ota_handle = nullptr;
         s_state = OTA_ERROR;
+        if (ps_saved) { esp_wifi_set_ps(old_ps); }
         lifecycle_end();
         return;
     }
@@ -233,6 +244,7 @@ void do_download(const std::string& url)
         esp_https_ota_abort(s_ota_handle);
         s_ota_handle = nullptr;
         s_state = OTA_ERROR;
+        if (ps_saved) { esp_wifi_set_ps(old_ps); }
         lifecycle_end();
         return;
     }
@@ -243,6 +255,7 @@ void do_download(const std::string& url)
         ESP_LOGE(kTag, "固件校验/写入失败：%s", esp_err_to_name(err));
         set_message("固件校验失败（%s）", esp_err_to_name(err));
         s_state = OTA_ERROR;
+        if (ps_saved) { esp_wifi_set_ps(old_ps); }
         lifecycle_end();
         return;
     }
