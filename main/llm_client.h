@@ -14,3 +14,8 @@ std::string ask_llm_stream(const std::string& user_text,
 
 // 清空多轮对话上下文
 void llm_reset_history();
+
+// 这句话是不是"需要新内容"的请求（笑话/故事/段子/再讲一个…）。
+// 这类请求会新建连接（见 CONFIG_AMYAI_LLM_FRESH_NEW_CONN），
+// 上层可以先播一句「让我想想」降低等待焦虑。
+bool llm_wants_fresh_content(const std::string& text);

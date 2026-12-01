@@ -16,6 +16,7 @@
 #include "tts_client.h"
 #include "esp_crt_bundle.h"
 #include "esp_err.h"
+#include "esp_random.h"
 #include "esp_http_client.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -261,6 +262,22 @@ void drop_stream_client()
     }
 }
 
+// 这次请求要不要"每次都不一样"。
+// 笑话/故事/段子这类需要新内容；控制指令则希望稳定（同一句话给同一个 JSON）。
+bool wants_fresh_content(const std::string& text)
+{
+    static const char* const kFreshWords[] = {
+        "笑话", "故事", "段子", "讲个", "讲一个", "说个",
+        "再来一个", "换一个", "换个", "还有吗",
+    };
+    for (const char* w : kFreshWords) {
+        if (text.find(w) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // 把最近一轮对话写进历史（和 ask_llm 的行为保持一致）
 void push_history(const std::string& user_text, const std::string& reply)
 {
@@ -397,7 +414,8 @@ std::string ask_llm(const std::string& user_text)
 
     cJSON* sys_msg = cJSON_CreateObject();
     cJSON_AddStringToObject(sys_msg, "role", "system");
-    cJSON_AddStringToObject(sys_msg, "content", kSystemPrompt);
+    const std::string sys_prompt = kSystemPrompt;
+    cJSON_AddStringToObject(sys_msg, "content", sys_prompt.c_str());
     cJSON_AddItemToArray(messages, sys_msg);
 
     // ★ 带上最近几轮对话，模型才知道"再讲一个"是在上一句基础上说的
@@ -418,9 +436,20 @@ std::string ask_llm(const std::string& user_text)
     cJSON_AddStringToObject(user_msg, "content", user_text.c_str());
     cJSON_AddItemToArray(messages, user_msg);
 
-    // ★ 聊天需要一点变化，否则同一句话永远得到同一个回答（但 0.7 实测控制指令仍稳定）
-    cJSON_AddNumberToObject(root, "temperature", 0.7);
+    // ★ 温度不覆写，用服务端默认值。
+    //   随机性由 seed 控制：笑话/故事这类需要新内容的请求带随机 seed，
+    //   否则 GLM 引擎默认 seed=0 → 同一个问题永远给同一个答案（实测现象）。
+    //   控制指令不带 seed，保持确定性（同一句话给同一个 JSON）。
+    uint32_t seed_val = 0;
+    if (wants_fresh_content(user_text)) {
+        seed_val = esp_random() & 0x7FFFFFFF;
+        cJSON_AddNumberToObject(root, "seed", static_cast<double>(seed_val));
+    }
     cJSON_AddNumberToObject(root, "max_tokens", 160);   // 限长：160 token ≈ 100 汉字；更小会把 JSON 截断
+
+    // ★ 诊断：实际发出的关键参数（seed 变没变 / 带了几条历史 / 用户原话）
+    ESP_LOGI(kTag, "[LLM请求] seed=%u 历史=%d 条 用户=\"%s\" 流式=0",
+             static_cast<unsigned>(seed_val), s_hist_count, user_text.c_str());
 
     char* body = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
@@ -430,6 +459,13 @@ std::string ask_llm(const std::string& user_text)
     }
 
     const std::string auth = std::string("Bearer ") + api_key;
+
+    // ★ 需要新内容的请求：断旧连接、建新连接（原因见 ask_llm_stream 里的说明）
+#if CONFIG_AMYAI_LLM_FRESH_NEW_CONN
+    if (wants_fresh_content(user_text)) {
+        drop_client();
+    }
+#endif
 
     // ---- 发请求（失败时重建连接再试一次）----
     esp_err_t err    = ESP_FAIL;
@@ -522,7 +558,8 @@ std::string ask_llm_stream(const std::string& user_text,
 
     cJSON* sys_msg = cJSON_CreateObject();
     cJSON_AddStringToObject(sys_msg, "role", "system");
-    cJSON_AddStringToObject(sys_msg, "content", kSystemPrompt);
+    const std::string sys_prompt = kSystemPrompt;
+    cJSON_AddStringToObject(sys_msg, "content", sys_prompt.c_str());
     cJSON_AddItemToArray(messages, sys_msg);
 
     for (int i = 0; i < s_hist_count; ++i) {
@@ -542,9 +579,21 @@ std::string ask_llm_stream(const std::string& user_text,
     cJSON_AddStringToObject(user_msg, "content", user_text.c_str());
     cJSON_AddItemToArray(messages, user_msg);
 
-    cJSON_AddNumberToObject(root, "temperature", 0.7);
+    // ★ 温度不覆写，用服务端默认值。
+    //   随机性由 seed 控制：笑话/故事这类需要新内容的请求带随机 seed，
+    //   否则 GLM 引擎默认 seed=0 → 同一个问题永远给同一个答案（实测现象）。
+    //   控制指令不带 seed，保持确定性（同一句话给同一个 JSON）。
+    uint32_t seed_val = 0;
+    if (wants_fresh_content(user_text)) {
+        seed_val = esp_random() & 0x7FFFFFFF;
+        cJSON_AddNumberToObject(root, "seed", static_cast<double>(seed_val));
+    }
     cJSON_AddNumberToObject(root, "max_tokens", 160);   // 限长：160 token ≈ 100 汉字；更小会把 JSON 截断
     cJSON_AddBoolToObject(root, "stream", true);
+
+    // ★ 诊断：实际发出的关键参数（seed 变没变 / 带了几条历史 / 用户原话）
+    ESP_LOGI(kTag, "[LLM请求] seed=%u 历史=%d 条 用户=\"%s\" 流式=1",
+             static_cast<unsigned>(seed_val), s_hist_count, user_text.c_str());
 
     char* body = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
@@ -556,6 +605,16 @@ std::string ask_llm_stream(const std::string& user_text,
 
     StreamCtx ctx;
     ctx.cb = &on_delta;
+
+    // ★ 需要新内容的请求（笑话/故事）：先断开现有长连接，强制新建。
+    //   智谱网关在复用连接时会忽略 seed，导致每次都返回同一段文本；
+    //   新连接则正常随机。控制指令不受影响，继续复用连接（省 300~600ms 握手）。
+#if CONFIG_AMYAI_LLM_FRESH_NEW_CONN
+    if (wants_fresh_content(user_text)) {
+        drop_stream_client();
+        ESP_LOGI(kTag, "需要新内容：断开旧连接，新建连接");
+    }
+#endif
 
     esp_err_t err    = ESP_FAIL;
     int       status = 0;
@@ -602,4 +661,10 @@ void llm_reset_history()
         s_hist_user[i].clear();
         s_hist_reply[i].clear();
     }
+}
+
+// 给上层用：判断这句话要不要走"新建连接"的路径（从而先播「让我想想」）
+bool llm_wants_fresh_content(const std::string& text)
+{
+    return wants_fresh_content(text);
 }

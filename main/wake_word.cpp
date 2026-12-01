@@ -10,6 +10,7 @@
 //   ⚠️ ES8311 的寄存器是易失的，每次上电都必须重新初始化（见 init_codec）
 
 #include "diag.h"
+#include "device_cfg.h"
 #include "wake_word.h"
 
 #include <cmath>
@@ -44,6 +45,17 @@
 namespace {
 
 constexpr const char* kTag = "wake";
+
+// 读运行时配置的"连续对话保持时长"（秒）。0 = 关闭连聊。
+// 以前这里用的是编译期 CONFIG_AMYAI_FOLLOW_UP_SEC（30 秒），
+// 网页/配置里设的 600 秒根本没生效 —— 这正是"听完笑话再说话没反应"的根因之一。
+int load_follow_up_sec()
+{
+    UserPrefs p{};
+    user_prefs_defaults(&p);
+    user_prefs_load(&p);
+    return static_cast<int>(p.follow_up_sec);
+}
 
 constexpr int kHwRate  = 16000;   // 2026-12-01：统一到 16k（ES8311 支持 8k~48k，44.1k 是历史包袱）
 constexpr int kAfeRate = 16000;   // esp-sr 只认这个
@@ -488,6 +500,10 @@ void WakeWord::run()
     int l_pk = 0, r_pk = 0;  // 左右声道峰值（诊断）
     bool follow_up_mode = false;   // 连续对话：回复完继续聆听，不用再喊唤醒词
     int follow_up_turns = 0;       // 连续对话轮数
+    // ★ 连续对话的时长用【运行时配置】(UserPrefs.follow_up_sec)，不是编译期常量：
+    //   以前用 CONFIG_AMYAI_FOLLOW_UP_SEC（30 秒），网页里设的 600 秒根本没生效。
+    int follow_up_sec = 300;       // 当前生效值（0 = 关闭连聊），进入连聊时从 NVS 刷新
+    int follow_up_idle_chunks = 0; // 本轮连聊里累计"没听到人声"的时长（100 块 = 1 秒）
     // ★ 麦克风声道判定：这块板子的数字麦固定只输出在某一路，开机统计 1 秒后锁定，
     //   不要用"开机至今累加"来比较（会 int 溢出，导致选到空声道被误判成断流）
     uint32_t ch_vote_left = 0;
@@ -875,14 +891,17 @@ void WakeWord::run()
                                       quiet_chunks >= quiet_need && total_chunks >= min_chunks;
                 const int rec_limit = music_window_ ? (kAfeRate * 5 / 2) : kRecordSamples;   // 音乐窗口最多 2.5 秒
 
-                // ★ 连续对话模式：设定时长内一直没人说话，就退出聆听、回到等唤醒词
-                const int kFollowUpChunks = CONFIG_AMYAI_FOLLOW_UP_SEC * 100;   // 100 块 = 1 秒
-                if (follow_up_mode && !music_window_ && !speech_seen && total_chunks >= kFollowUpChunks) {
+                // ★ 连续对话的时长判定放在下面"没听到人声"的分支里（按累计空闲时长算），
+                //   这里只保留原来的"单个窗口超长"兜底，正常情况下不会触发。
+                const int kFollowUpChunks = follow_up_sec * 100;
+                if (follow_up_mode && !music_window_ && !speech_seen && kFollowUpChunks > 0 &&
+                    total_chunks >= kFollowUpChunks) {
                     recording = false;
                     follow_up_mode = false;
                     rec_fill = 0;
                     afe_fill = 0;
                     enabled_ = true;
+                    follow_up_idle_chunks = 0;
                     ESP_LOGI(kTag, "连续对话窗口结束（没听到说话），回到唤醒词模式");
                 } else if (vad_done || rec_fill >= rec_limit) {
                     recording = false;
@@ -903,9 +922,22 @@ void WakeWord::run()
                             }
                             recording = true;      // 音乐窗口：继续听
                             noise_pk = 1200;
-                        } else if (follow_up_mode && ++follow_up_turns < 1) {
-                            recording = true;      // 继续听下一句
-                            noise_pk = 1200;
+                        } else if (follow_up_mode) {
+                            // ★ 没听到人声：累计空闲时长，没到时限就重开一个窗口继续听。
+                            //   以前这里是"一个空窗口就退出"，所以回复完 5 秒就回唤醒词模式，
+                            //   用户听完笑话再说「再讲一个」已经完全没反应。
+                            follow_up_idle_chunks += total_chunks;
+                            const int limit = follow_up_sec * 100;
+                            if (follow_up_sec > 0 && follow_up_idle_chunks < limit) {
+                                recording = true;      // 继续听下一句
+                                noise_pk = 1200;
+                            } else {
+                                ESP_LOGI(kTag, "连续对话结束（累计 %d 秒无人说话），回到唤醒词模式",
+                                         follow_up_idle_chunks / 100);
+                                enabled_ = true;
+                                follow_up_mode = false;
+                                follow_up_idle_chunks = 0;
+                            }
                         } else {
                             enabled_ = true;
                             follow_up_mode = false;
@@ -1034,6 +1066,7 @@ void WakeWord::run()
                             quiet_chunks = 0;
                             total_chunks = 0;
                             speech_chunks = 0;
+                            follow_up_idle_chunks = 0;   // 每成功一轮就是新的一段，重新计时
                             recording = true;   // ★ 必须真的开始录音，否则只是"看起来在听"
                             noise_pk = 1200;
                             ESP_LOGI(kTag, "继续聆听（连续对话第 %d 轮），可以直接说话", follow_up_turns);
@@ -1318,6 +1351,8 @@ void WakeWord::run()
                         speech_total = 0;
                         follow_up_mode = true;   // 回复完之后继续聆听
                         follow_up_turns = 0;
+                        follow_up_sec = load_follow_up_sec();   // 用运行时配置（默认 5 分钟）
+                        follow_up_idle_chunks = 0;
                         ESP_LOGI(kTag, "开始录音（说完自动结束，最长 6 秒）");
                     }
                 }
@@ -1346,6 +1381,8 @@ void WakeWord::run()
                 force_follow_up_ = false;
                 follow_up_mode = true;
                 follow_up_turns = 0;
+                follow_up_sec = load_follow_up_sec();
+                follow_up_idle_chunks = 0;
                 recording = true;
                 rec_fill = 0;
                 afe_fill = 0;

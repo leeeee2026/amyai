@@ -14,6 +14,7 @@
 #include "prompt_hao_ok.h"
 #include "prompt_bye.h"
 #include "prompt_no_net.h"
+#include "prompt_thinking.h"
 
 namespace {
 
@@ -85,21 +86,27 @@ constexpr int kLocalAckDelayMs = 500;
 
 // 统一的提示音播放任务体：先暂停录音，再延迟，再播，最后恢复。
 // 顺序很重要——暂停要覆盖"延迟 + 播放"整段时间，否则用户在延迟里说的话会被录进半截。
-void cue_task_body(const int16_t* pcm, size_t len, int rate)
+// delay_ms：播报前等多久。默认 kLocalAckDelayMs（500ms，给用户一个"我在听"的停顿），
+//           「让我想想」这类要求立即反馈的提示音传 0。
+void cue_task_body(const int16_t* pcm, size_t len, int rate, uint32_t delay_ms)
 {
     wake_pause_listening(true);
-    vTaskDelay(pdMS_TO_TICKS(kLocalAckDelayMs));
+    if (delay_ms > 0) {
+        vTaskDelay(pdMS_TO_TICKS(delay_ms));
+    }
     audio_hub_play_pcm(pcm, len, rate, AUDIO_PRIO_PROMPT);
     wake_pause_listening(false);
 }
 
 // 创建一个播放任务，失败则立刻恢复暂停状态（否则设备会"失聪"）
-bool spawn_cue(const char* name, const int16_t* pcm, size_t len, int rate, uint32_t stack)
+bool spawn_cue(const char* name, const int16_t* pcm, size_t len, int rate, uint32_t stack,
+               uint32_t delay_ms = kLocalAckDelayMs)
 {
     struct Args {
         const int16_t* pcm;
         size_t len;
         int rate;
+        uint32_t delay_ms;
     };
     auto* args = static_cast<Args*>(malloc(sizeof(Args)));
     if (args == nullptr) {
@@ -108,10 +115,11 @@ bool spawn_cue(const char* name, const int16_t* pcm, size_t len, int rate, uint3
     args->pcm = pcm;
     args->len = len;
     args->rate = rate;
+    args->delay_ms = delay_ms;
     const BaseType_t ok = xTaskCreate(
         [](void* p) {
             auto* a = static_cast<Args*>(p);
-            cue_task_body(a->pcm, a->len, a->rate);
+            cue_task_body(a->pcm, a->len, a->rate, a->delay_ms);
             free(a);
             vTaskDelete(nullptr);
         },
@@ -138,7 +146,6 @@ void local_play_ok()
 
 void local_play_no_net()
 {
-    // 冷却 15 秒，防止用户反复说话时一直播提示音
     static int64_t last_ms = 0;
     const int64_t now = esp_timer_get_time() / 1000;
     if (now - last_ms < 15000) {
@@ -147,6 +154,13 @@ void local_play_no_net()
     last_ms = now;
 
     spawn_cue("nonet", kPromptNoNet, kPromptNoNetLen, kPromptNoNetRate, 4096);
+}
+
+// 「让我想想」：需要新建连接去请求新内容（笑话/故事）时立刻给个反馈。
+// delay=0：不套用 500ms 的默认停顿，说完就播（这条的意义就是"马上有回应"）。
+void local_play_thinking()
+{
+    spawn_cue("think", kPromptThink, kPromptThinkLen, kPromptThinkRate, 3072, 0);
 }
 
 // 音乐窗口专用：这句话像不像"音乐操作"指令。

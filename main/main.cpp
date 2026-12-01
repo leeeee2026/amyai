@@ -639,6 +639,12 @@ struct ConvJob {
 };
 QueueHandle_t s_conv_q = nullptr;
 
+// ★ 忙标志：一轮 ASR→LLM→TTS 正在处理。
+//   这期间用户再说的话默认丢弃（否则会排队，等上一轮播完又播一次，
+//   表现就是"以为没听到又重复说，结果听到两个笑话"）。
+//   例外：唤醒词（用户明确重新发起）——打断当前这轮，处理新的。
+volatile bool g_conv_busy = false;
+
 void conv_task(void*)
 {
     ConvJob job{};
@@ -647,7 +653,9 @@ void conv_task(void*)
             continue;
         }
         if (g_pipeline && (job.pcm != nullptr || job.text != nullptr)) {
+            g_conv_busy = true;          // ★ 忙：ASR/LLM/TTS 整轮处理中
             g_pipeline(job.pcm, job.n, job.text);
+            g_conv_busy = false;
         }
         if (job.pcm != nullptr) {
             free(job.pcm);
@@ -683,6 +691,19 @@ void conv_submit(const int16_t* pcm, size_t samples)
 {
     if (pcm == nullptr || samples == 0 || s_conv_q == nullptr) {
         return;
+    }
+    // ★ 忙状态：上一轮（ASR→LLM→TTS）还没处理完。
+    //   默认丢弃这句录音——用户大概率是"以为没听到"又重复了一遍，
+    //   排进队列会在上一轮播完后再说一遍（听到两个笑话）。
+    //   例外：唤醒词。用户明确重新喊了唤醒词，说明要打断当前这轮。
+    if (g_conv_busy) {
+        if (!g_from_wake) {
+            ESP_LOGW("amyai", "【忙】上一轮还在处理，丢弃本次录音（播报中请说「停下」打断）");
+            return;
+        }
+        ESP_LOGW("amyai", "【忙】收到唤醒词，打断当前这轮");
+        tts_request_cancel();
+        audio_hub_request_preempt(AUDIO_PRIO_PROMPT);
     }
     // 上一段还在处理就不排队了（用户又说了新的也没意义，还会堆积内存）
     if (uxQueueMessagesWaiting(s_conv_q) >= 1) {
@@ -1147,6 +1168,12 @@ extern "C" void app_main(void)
             //     等大模型流式回复直接开口（少一次无谓的抢话和 AEC 干扰）
 
             // 3. 文字 -> 带意图的 JSON（★ 流式：边生成边播报 reply）
+            //   ★ 需要新内容（笑话/故事）时这条路会新建连接，多花 300~600ms，
+            //     先播一句本地「让我想想」（立即播，不含 500ms 停顿），
+            //     免得用户以为没听到又重复一遍。
+            if (llm_wants_fresh_content(text)) {
+                local_play_thinking();
+            }
             const int64_t t_llm0 = esp_timer_get_time();
             int64_t t_first_delta_us = 0;
             reply_player_begin();

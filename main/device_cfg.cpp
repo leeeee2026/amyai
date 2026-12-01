@@ -169,7 +169,7 @@ void user_prefs_defaults(UserPrefs* out)
     d.volume        = 70;
     d.tts_speed     = 1;
     d.tts_voice     = 1;
-    d.follow_up_sec = 600;
+    d.follow_up_sec = 300;      // 连续对话保持 5 分钟（每成功一轮重新计时）
     d.ack_enabled   = 1;
     d.child_lock    = 0;
     d.sedentary_min = 0;
