@@ -1,4 +1,4 @@
-#include "ota_manager.h"
+﻿#include "ota_manager.h"
 
 #include <cstdarg>
 #include <cstdio>
@@ -14,6 +14,7 @@
 #include "esp_log.h"
 #include "esp_ota_ops.h"
 #include "esp_system.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -32,6 +33,7 @@ enum Cmd : int {
 
 volatile int      s_state       = OTA_IDLE;
 volatile int      s_progress    = 0;
+volatile int      s_speed_kbps  = 0;     // 下载速度（KB/s），网页显示用
 volatile bool     s_cancel_req  = false;
 volatile uint32_t s_image_size  = 0;
 char              s_latest[32]  = {0};
@@ -179,6 +181,8 @@ void do_download(const std::string& url)
     }
     ESP_LOGI(kTag, "开始下载固件：%d 字节", total);
     int since_yield = 0;
+    int64_t last_sample_us = esp_timer_get_time();
+    int     last_sample_bytes = 0;
     while (true) {
         if (s_cancel_req) {
             ESP_LOGW(kTag, "用户取消，中止下载");
@@ -203,6 +207,15 @@ void do_download(const std::string& url)
         if (++since_yield >= 16) {
             since_yield = 0;
             vTaskDelay(1);
+        }
+        // 每 500ms 更新一次速度（KB/s），网页上显示，方便判断网络是否正常
+        const int64_t now_us = esp_timer_get_time();
+        if (now_us - last_sample_us >= 500LL * 1000) {
+            const int64_t dt_us = now_us - last_sample_us;
+            const int delta = read - last_sample_bytes;
+            s_speed_kbps = static_cast<int>((static_cast<int64_t>(delta) * 1000 / 1024) * 1000 / dt_us);
+            last_sample_us = now_us;
+            last_sample_bytes = read;
         }
     }
 
@@ -331,6 +344,7 @@ const char* ota_message()         { return s_message; }
 uint32_t    ota_image_size()      { return s_image_size; }
 int         ota_state()           { return s_state; }
 int         ota_progress()        { return s_progress; }
+int         ota_speed_kbps()      { return s_speed_kbps; }
 
 void ota_request_check()  { post_cmd(CMD_CHECK); }
 void ota_request_start()  { post_cmd(CMD_START); }

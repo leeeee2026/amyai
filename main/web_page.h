@@ -472,7 +472,7 @@ function otaRender(s){
     $('otaMsg').textContent='升级完成，设备正在重启…页面会自动刷新';
     return;
   }
-  if(s.message){$('otaMsg').textContent=s.message+(downloading?('（'+p+'%）'):'')}
+  if(s.message){$('otaMsg').textContent=s.message+(downloading?('（'+p+'%'+(s.speed?(' · '+s.speed+' KB/s'):'')+'）'):'')}
   else if(s.latest && s.current && s.latest===s.current){$('otaMsg').textContent='已是最新版本'}
   else{$('otaMsg').textContent='点「检查更新」查询服务器上的版本，确认后再点「更新」。'}
 }

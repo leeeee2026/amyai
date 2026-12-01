@@ -662,6 +662,7 @@ esp_err_t handle_ota_status(httpd_req_t* req)
     cJSON_AddStringToObject(o, "latest", ota_latest_version());
     cJSON_AddNumberToObject(o, "state", ota_state());
     cJSON_AddNumberToObject(o, "progress", ota_progress());
+    cJSON_AddNumberToObject(o, "speed", ota_speed_kbps());
     cJSON_AddNumberToObject(o, "size", ota_image_size());
     cJSON_AddStringToObject(o, "message", ota_message());
 

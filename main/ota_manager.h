@@ -48,6 +48,7 @@ void ota_set_lifecycle_hook(void (*on_begin)(const char* version), void (*on_end
 
 int ota_state();                     // OtaState
 int ota_progress();                  // 0~100
+int ota_speed_kbps();                // 当前下载速度（KB/s，仅下载中有意义）
 
 // 新固件首次启动且联网成功后调用：确认有效，取消自动回滚
 void ota_mark_valid_if_pending();
