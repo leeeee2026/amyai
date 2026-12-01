@@ -101,7 +101,30 @@ void write_resampled(const int16_t* pcm, size_t count, int src_rate, float* phas
         const int16_t b = (i0 + 1 < 0) ? (streaming ? s_res_last : pcm[0])
                                        : ((i0 + 1 >= static_cast<int>(count)) ? pcm[count - 1]
                                                                               : pcm[i0 + 1]);
-        float v = static_cast<float>(a) + static_cast<float>(b - a) * frac;
+        float v;
+        if (step > 1.01f) {
+            // ★ 降采样（如 TTS 的 24kHz → 硬件 16kHz）：不能直接线性插值，
+            //   8kHz 以上的成分会折返成杂音（设备上听着发刺、发闷）。
+            //   这里对 [pos, pos+step) 这一段的源样本取平均——等效一个简单的
+            //   box 低通，代价是每个输出样本多算 1~2 次加法。
+            int s0 = i0;
+            int s1 = static_cast<int>(pos + step);
+            if (s0 < 0) {
+                s0 = 0;
+            }
+            if (s1 >= static_cast<int>(count)) {
+                s1 = static_cast<int>(count) - 1;
+            }
+            float sum = 0.0f;
+            int n = 0;
+            for (int i = s0; i <= s1; ++i) {
+                sum += static_cast<float>(pcm[i]);
+                ++n;
+            }
+            v = (n > 0) ? (sum / static_cast<float>(n)) : static_cast<float>(a);
+        } else {
+            v = static_cast<float>(a) + static_cast<float>(b - a) * frac;
+        }
 
         // 高频提升（一阶差分）：小喇叭低频重、高频弱，提一下辅音会清楚很多
         if (s_treble > 0.001f) {

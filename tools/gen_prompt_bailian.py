@@ -32,7 +32,7 @@ SDKCONFIG = os.path.join(HOME, "sdkconfig")
 PEAK = 0.85
 FADE_MS = 8
 TRIM_DB = -32
-OUT_RATE = 24000            # 和百炼原生产出一致，不重采样
+OUT_RATE = 16000            # 固件硬件采样率：直接给 16k，避免设备端线性插值重采样产生混叠
 
 
 def api_key():
@@ -81,8 +81,18 @@ def to_pcm(wav_bytes):
 
 
 def resample(x, sr_in, sr_out):
+    """带抗混叠的重采样。
+    直接线性插值把 24k 降到 16k 时，8kHz 以上的成分会折返成杂音（设备上听着发刺）。
+    这里先做一次加窗 sinc 低通，再插值。"""
     if sr_in == sr_out:
         return x
+    if sr_out < sr_in:
+        cutoff = 0.45 * sr_out / sr_in      # 归一化截止（留一点过渡带）
+        taps = 63
+        n = np.arange(taps) - (taps - 1) / 2.0
+        h = np.sinc(2.0 * cutoff * n) * np.hamming(taps)
+        h = h / np.sum(h)
+        x = np.convolve(x, h, mode="same").astype(np.float32)
     n_out = int(round(len(x) * sr_out / sr_in))
     idx = np.linspace(0.0, len(x) - 1, n_out)
     return np.interp(idx, np.arange(len(x)), x).astype(np.float32)
