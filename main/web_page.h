@@ -151,6 +151,17 @@ body::before{content:"";position:fixed;inset:0;pointer-events:none;
 .btn.soft{background:rgba(34,211,238,.1);border:1px solid rgba(34,211,238,.35);color:#7DE7F7;height:46px}
 .tip{margin:11px 0 0;font-size:11.5px;color:#6E7A90;line-height:1.55}
 
+/* 固件升级进度条 */
+.otabar{height:8px;border-radius:6px;background:rgba(255,255,255,.08);overflow:hidden;margin:12px 0 4px;display:none}
+.otabar.on{display:block}
+.otabar>i{display:block;height:100%;width:0;background:linear-gradient(90deg,#22D3EE,#3B82F6);transition:width .25s ease}
+.otarow{display:flex;justify-content:space-between;align-items:center;font-size:13.5px;margin-bottom:9px}
+.otarow>span{color:#8B96AB}
+.otarow>b{color:#E6EDF7;font-weight:600;font-variant-numeric:tabular-nums}
+.otabtns{display:flex;gap:10px;margin-top:12px}
+.otabtns .btn{flex:1;height:44px;font-size:14.5px}
+.otabtns .btn[disabled]{opacity:.38;cursor:not-allowed}
+
 /* 扫描结果列表 */
 .aplist{max-height:0;overflow:hidden;transition:max-height .3s ease;border-radius:12px;
   background:rgba(9,12,18,.75);margin-bottom:0}
@@ -392,6 +403,20 @@ body::before{content:"";position:fixed;inset:0;pointer-events:none;
 
   <!-- 高级 -->
   <section class="pane" id="pane-adv">
+    <div class="sect"><div class="line"><span>固 件 升 级</span></div></div>
+    <div class="card">
+      <h2><span class="bar"></span>在线升级</h2>
+      <div class="otarow"><span>当前版本</span><b id="otaCur">-</b></div>
+      <div class="otarow"><span>最新版本</span><b id="otaLatest">-</b></div>
+      <div class="otabar" id="otaBarWrap"><i id="otaBar"></i></div>
+      <p class="tip" id="otaMsg">点「检查更新」查询服务器上的版本，确认后再点「更新」。</p>
+      <div class="otabtns">
+        <button class="btn soft" id="otaCheckBtn" onclick="otaCheck()">检查更新</button>
+        <button class="btn primary" id="otaStartBtn" onclick="otaStart()" disabled>更新</button>
+        <button class="btn soft" id="otaCancelBtn" onclick="otaCancel()" disabled>取消</button>
+      </div>
+    </div>
+
     <div class="sect"><div class="line"><span>危 险 操 作</span></div></div>
     <div class="card">
       <h2><span class="bar" style="background:linear-gradient(180deg,#F87171,#FCA5A5)"></span>恢复出厂设置</h2>
@@ -421,6 +446,47 @@ function go(p,el){
   $('pane-'+p).classList.add('on');
   $('title').textContent=TITLES[p];
   $('main').scrollTop=0;
+  // 进入"高级设置"才轮询升级状态，离开就停，省得一直在发请求
+  if(p==='adv'){ otaPoll(); if(!OTAT){OTAT=setInterval(otaPoll,1000)} }
+  else if(OTAT){ clearInterval(OTAT); OTAT=null; }
+}
+
+// ---------------- 固件升级 ----------------
+var OTAT=null;
+function otaRender(s){
+  s=s||{};
+  $('otaCur').textContent=s.current||'-';
+  $('otaLatest').textContent=s.latest||'-';
+  var st=s.state|0,p=s.progress|0;
+  var downloading=(st===4),ready=(st===5);
+  $('otaBarWrap').classList.toggle('on',downloading||ready);
+  $('otaBar').style.width=(ready?100:(downloading?p:0))+'%';
+  $('otaCheckBtn').disabled=(st===1||st===4);
+  $('otaStartBtn').disabled=(st!==3);
+  $('otaCancelBtn').disabled=(st!==4);
+  if(s.message){$('otaMsg').textContent=s.message+(downloading?('（'+p+'%）'):'')}
+}
+function otaPoll(){
+  fetch('/ota/status').then(function(r){return r.json()}).then(otaRender).catch(function(){});
+}
+function otaCheck(){
+  $('otaMsg').textContent='正在查询服务器…';
+  fetch('/ota/check',{method:'POST'}).then(function(){
+    setTimeout(otaPoll,800);
+  }).catch(function(){toast('查询失败')});
+  if(!OTAT){OTAT=setInterval(otaPoll,1000)}
+}
+function otaStart(){
+  if(!confirm('确定现在升级吗？升级过程中请勿断电。')) return;
+  $('otaMsg').textContent='开始下载…';
+  fetch('/ota/start',{method:'POST'}).then(function(){
+    setTimeout(otaPoll,500);
+  }).catch(function(){toast('启动失败')});
+  if(!OTAT){OTAT=setInterval(otaPoll,1000)}
+}
+function otaCancel(){
+  fetch('/ota/cancel',{method:'POST'}).then(function(){setTimeout(otaPoll,400)})
+    .catch(function(){toast('取消失败')});
 }
 function pick(el){
   var kids=el.parentNode.children;

@@ -14,6 +14,7 @@
 
 #include "cJSON.h"
 #include "device_cfg.h"
+#include "ota_manager.h"
 #include "diag.h"
 #include "esp_err.h"
 #include "esp_event.h"
@@ -649,10 +650,62 @@ bool start_ap_impl(int channel)
     return true;
 }
 
+// ---- OTA 相关接口 ----
+esp_err_t handle_ota_status(httpd_req_t* req)
+{
+    cJSON* o = cJSON_CreateObject();
+    if (o == nullptr) {
+        httpd_resp_sendstr(req, "{}");
+        return ESP_OK;
+    }
+    cJSON_AddStringToObject(o, "current", ota_current_version());
+    cJSON_AddStringToObject(o, "latest", ota_latest_version());
+    cJSON_AddNumberToObject(o, "state", ota_state());
+    cJSON_AddNumberToObject(o, "progress", ota_progress());
+    cJSON_AddNumberToObject(o, "size", ota_image_size());
+    cJSON_AddStringToObject(o, "message", ota_message());
+
+    char* s = cJSON_PrintUnformatted(o);
+    cJSON_Delete(o);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_sendstr(req, (s != nullptr) ? s : "{}");
+    if (s != nullptr) {
+        cJSON_free(s);
+    }
+    return ESP_OK;
+}
+
+esp_err_t handle_ota_check(httpd_req_t* req)
+{
+    ota_request_check();
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr(req, R"({"ok":true})");
+    return ESP_OK;
+}
+
+esp_err_t handle_ota_start(httpd_req_t* req)
+{
+    ESP_LOGI(kTag, "→ POST /ota/start 用户点击更新");
+    ota_request_start();
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr(req, R"({"ok":true})");
+    return ESP_OK;
+}
+
+esp_err_t handle_ota_cancel(httpd_req_t* req)
+{
+    ESP_LOGI(kTag, "→ POST /ota/cancel 用户取消更新");
+    ota_request_cancel();
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr(req, R"({"ok":true})");
+    return ESP_OK;
+}
+
 bool start_http_impl()
 {
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
-    cfg.max_uri_handlers = 20;   // 8 个业务接口 + 6 个 captive 探测，留余量
+    cfg.max_uri_handlers = 20;   // 8 个业务接口 + 4 个 OTA + 6 个 captive 探测，留余量
     cfg.lru_purge_enable = true;
     cfg.server_port      = 80;
     cfg.stack_size       = 6144;   // 处理 JSON 用，稍微给足一点
@@ -713,6 +766,31 @@ bool start_http_impl()
     u_save.method = HTTP_POST;
     u_save.handler = handle_save;
     httpd_register_uri_handler(s_server, &u_save);
+
+    // ---- OTA ----
+    httpd_uri_t u_ota_status = {};
+    u_ota_status.uri = "/ota/status";
+    u_ota_status.method = HTTP_GET;
+    u_ota_status.handler = handle_ota_status;
+    httpd_register_uri_handler(s_server, &u_ota_status);
+
+    httpd_uri_t u_ota_check = {};
+    u_ota_check.uri = "/ota/check";
+    u_ota_check.method = HTTP_POST;
+    u_ota_check.handler = handle_ota_check;
+    httpd_register_uri_handler(s_server, &u_ota_check);
+
+    httpd_uri_t u_ota_start = {};
+    u_ota_start.uri = "/ota/start";
+    u_ota_start.method = HTTP_POST;
+    u_ota_start.handler = handle_ota_start;
+    httpd_register_uri_handler(s_server, &u_ota_start);
+
+    httpd_uri_t u_ota_cancel = {};
+    u_ota_cancel.uri = "/ota/cancel";
+    u_ota_cancel.method = HTTP_POST;
+    u_ota_cancel.handler = handle_ota_cancel;
+    httpd_register_uri_handler(s_server, &u_ota_cancel);
 
     // captive portal 探测（安卓 / iOS 各一个，都 302 到首页）
     static const char* kProbe[] = {

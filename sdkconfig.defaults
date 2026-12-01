@@ -71,3 +71,11 @@ CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=32
 CONFIG_LWIP_TCP_WND_DEFAULT=16384
 CONFIG_LWIP_TCP_RECVMBOX_SIZE=16
 CONFIG_LWIP_TCP_SND_BUF_DEFAULT=16384
+
+# ---------------------------------------------------------------------------
+# OTA 升级
+# ---------------------------------------------------------------------------
+# 新固件启动后必须"确认有效"，否则 bootloader 自动回滚到旧分区
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+# 开发阶段允许 http:// 的 OTA 地址（局域网临时服务器）；上线后应走 https 并关掉这个
+CONFIG_OTA_ALLOW_HTTP=y

@@ -48,6 +48,7 @@
 #include "audio_hub.h"
 #include "device_cfg.h"
 #include "web_portal.h"
+#include "ota_manager.h"
 #include "wifi_prov.h"
 
 namespace {
@@ -429,6 +430,8 @@ bool check_internet()
     int status = 0;
     if (http_get_test(kTestUrl, &status)) {
         ESP_LOGI(kTag, "结论：外网可用 ✅");
+        // 新固件（OTA 后首次启动）联网成功 → 确认有效，取消自动回滚
+        ota_mark_valid_if_pending();
         return true;
     }
     ESP_LOGE(kTag, "结论：DNS 通了但 HTTP 不通（可能有强制门户/防火墙）");
@@ -821,6 +824,9 @@ extern "C" void app_main(void)
         err = nvs_flash_init();
     }
     ESP_ERROR_CHECK(err);
+
+    // OTA：记录当前版本、启动升级任务（不自动升级，等网页按钮触发）
+    ota_init();
 
     // ================= 配网判定（必须在音频初始化之前）=================
     // 网页配网模式不初始化音频 / AFE / TTS，把内部 RAM 全让给 AP + HTTP 服务。

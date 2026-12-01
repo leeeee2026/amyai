@@ -33,6 +33,16 @@ menu "Amyai 配置"
 
             关掉则所有请求都复用连接（最省延迟，但笑话可能重复）。
 
+    config AMYAI_OTA_MANIFEST_URL
+        string "OTA 版本清单地址"
+        default "http://192.168.5.6:8000/fw/manifest.json"
+        help
+            网页上点【检查更新】时，板子去这个地址拉 JSON：
+            {"version":"1.0.44","url":"http://.../amyai.bin","size":2345678}
+
+            开发阶段指向 PC 上的临时服务器（http）；
+            上线改成阿里云 OSS 的 https 地址，并关掉 CONFIG_OTA_ALLOW_HTTP。
+
 endmenu
 
 menu "Amyai 音频硬件"
