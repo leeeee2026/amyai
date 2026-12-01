@@ -159,7 +159,7 @@ body::before{content:"";position:fixed;inset:0;pointer-events:none;
 .otarow>span{color:#8B96AB}
 .otarow>b{color:#E6EDF7;font-weight:600;font-variant-numeric:tabular-nums}
 .otabtns{display:flex;gap:10px;margin-top:12px}
-.otabtns .btn{flex:1;height:44px;font-size:14.5px}
+.otabtns .btn{flex:1 1 0;width:auto;min-width:0;height:44px;font-size:14.5px;white-space:nowrap}
 .otabtns .btn[disabled]{opacity:.38;cursor:not-allowed}
 
 /* 扫描结果列表 */

@@ -22,6 +22,12 @@ $env:PYTHONUTF8 = '1'
 # 1) 编译
 & { . 'C:\Espressif\tools\Microsoft.051e4c4.PowerShell_profile.ps1' }
 Set-Location 'E:\work\amyai'
+# 版本号是 1.0.<git 提交数>，CMake 会缓存它；每次发布前强制重新配置，保证版本号跟着提交走
+idf.py reconfigure
+if ($LASTEXITCODE -ne 0) {
+    Write-Output 'RECONFIGURE_FAILED'
+    exit 1
+}
 idf.py build
 if ($LASTEXITCODE -ne 0) {
     Write-Output 'BUILD_FAILED'
