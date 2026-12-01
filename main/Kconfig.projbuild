@@ -227,11 +227,12 @@ menu "Amyai 交互"
 
     config AMYAI_FOLLOW_UP_SEC
         int "连续对话保持时长（秒）"
-        default 600
+        default 30
         range 3 3600
         help
             回复完之后继续聆听多久。这段时间内用户不需要再喊唤醒词。
-            设大（比如 600）适合"一直陪聊"；设小（10~30）更省流量、更不容易被电视等背景音误触发。
+            设大（比如 600）适合"一直陪聊"，但也更容易被电视/回声误触发成"自问自答"；
+            设小（10~30）更省流量、更稳。
 
 endmenu
 
@@ -322,11 +323,12 @@ menu "Amyai 回声消除（AEC）"
 
     config AMYAI_AEC
         bool "启用声学回声消除（AEC）"
-        default y
+        default n
         help
             打开后 AFE 会接收"麦克风 + 喇叭参考"两路信号，把喇叭自己发出的声音
-            从麦克风里消掉。这样设备播报时也能继续听，才能实现"打断"。
-            关闭则回到旧行为（播报期间不聆听）。
+            从麦克风里消掉。这样设备播报时也能继续听，才能实现"任意人声打断"。
+            默认关闭：默认的"唤醒词打断"不需要 AEC，省 CPU、也少一层干扰。
+            选择"任意人声打断"时会自动打开（见下方 select）。
 
     config AMYAI_AEC_REF_DELAY_MS
         int "参考信号延迟补偿（毫秒）"
@@ -340,13 +342,32 @@ menu "Amyai 回声消除（AEC）"
 
     config AMYAI_BARGE_IN
         bool "支持打断（播报中直接说话可打断）"
-        depends on AMYAI_AEC
         default y
         help
-            打开后，设备播报时也会继续听（靠 AEC 消掉自己的声音）。
-            检测到持续人声就立刻停止播报、转入录音，用户不用等它说完。
-            依赖 AEC：没有回声消除时打开这个，喇叭声会被当成人在说话，
-            设备会自己打断自己。
+            打开后，设备播报时也会继续听，用户可以中途打断。
+            具体用哪种打断方式见下面的"播报中的打断方式"。
+
+    choice AMYAI_BARGE_MODE
+        prompt "播报中的打断方式"
+        depends on AMYAI_BARGE_IN
+        default AMYAI_BARGE_WAKE
+
+    config AMYAI_BARGE_WAKE
+        bool "唤醒词打断（推荐）"
+        help
+            播报中只有重新喊唤醒词才打断，其它声音（电视、音乐、喇叭回声）一律忽略。
+            实测这块板子喇叭离麦克风很近，AEC 消不干净回声，
+            "任意人声打断"会导致播报中途自己打断自己、甚至自问自答；
+            唤醒词打断最稳，也符合按摩椅的使用场景。
+
+    config AMYAI_BARGE_VOICE
+        bool "任意人声打断（灵敏，但近场容易自打断）"
+        select AMYAI_AEC
+        help
+            播报中只要检测到持续人声（阈值见 AMYAI_BARGE_MIN_MS）就打断。
+            反应最快，但喇叭离麦克风近时回声会被当成人声，必须配合 AEC，
+            所以选这一项会自动打开 AEC。
+    endchoice
 
     config AMYAI_BARGE_MIN_MS
         int "打断需要的人声时长（毫秒）"

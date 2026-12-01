@@ -24,7 +24,9 @@ enum AudioPriority {
 
 // 由 wake_word 在 I2S TX 建好后调用一次。
 // pa_ctrl: 功放开关回调（wake_word 里的 pa_set），可为 nullptr。
-void audio_hub_init(i2s_chan_handle_t tx, void (*pa_ctrl)(bool));
+// drain_ms: 播放写完后还要等多久才关功放。必须 ≥ I2S DMA 的缓冲深度，
+//           否则最后一段音频还在 DMA 里没放出去，会被直接掐掉（听感：尾音变短）。
+void audio_hub_init(i2s_chan_handle_t tx, void (*pa_ctrl)(bool), int drain_ms = 100);
 
 // 音量 0-100
 void audio_hub_set_volume(int percent);

@@ -52,7 +52,8 @@ reply 里不要出现英文单引号或双引号，需要引号时用中文「�
 【意图】
 控制按摩椅 -> {"reply":"确认语","intent":"control","cmd":...}（多动作用 "actions":[...]）
 闲聊问答 -> {"reply":"...","intent":"chat"}（不超过25字，口语，不反问）
-问你能做什么 -> {"reply":"...","intent":"intro"}
+讲笑话/讲故事/介绍 -> {"reply":"...","intent":"chat"}（不超过80字，讲完就停，不要展开）
+问你能做什么 -> {"reply":"...","intent":"intro"}（不超过60字）
 用户明确要音乐/歌/曲时才用（没提音乐的一律 chat/unknown） -> {"reply":"","intent":"music","action":"play|stop|next","query":"..."}（music 的 reply 必须为空字符串，直接执行不播报）
 不懂/无关 -> {"reply":"...","intent":"unknown"}
 用户让退出/退下/没事了/不用了 -> {"reply":"","intent":"sleep"}（回复由系统固定播报，reply 必须为空）
@@ -417,7 +418,7 @@ std::string ask_llm(const std::string& user_text)
 
     // ★ 聊天需要一点变化，否则同一句话永远得到同一个回答（但 0.7 实测控制指令仍稳定）
     cJSON_AddNumberToObject(root, "temperature", 0.7);
-    cJSON_AddNumberToObject(root, "max_tokens", 220);   // 太小会把回复截断成非法 JSON
+    cJSON_AddNumberToObject(root, "max_tokens", 160);   // 限长：160 token ≈ 100 汉字；更小会把 JSON 截断
 
     char* body = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
@@ -540,7 +541,7 @@ std::string ask_llm_stream(const std::string& user_text,
     cJSON_AddItemToArray(messages, user_msg);
 
     cJSON_AddNumberToObject(root, "temperature", 0.7);
-    cJSON_AddNumberToObject(root, "max_tokens", 220);   // 太小会把回复截断成非法 JSON
+    cJSON_AddNumberToObject(root, "max_tokens", 160);   // 限长：160 token ≈ 100 汉字；更小会把 JSON 截断
     cJSON_AddBoolToObject(root, "stream", true);
 
     char* body = cJSON_PrintUnformatted(root);

@@ -223,7 +223,8 @@ void pipe_start()
     s_pipe.head = s_pipe.tail = s_pipe.count = 0;
     started = true;
     // ★ 优先级 8：高于唤醒任务(5)，I2S 喂数据绝不能被打断，否则声音会卡
-    xTaskCreate(pipe_consumer, "tts_play", 4096, nullptr, 8, nullptr);
+    // ★ 播放任务绑 core0（和 Wi-Fi/TLS 一起），把 core1 留给硬实时的采集+AFE
+    xTaskCreatePinnedToCore(pipe_consumer, "tts_play", 4096, nullptr, 8, nullptr, 0);
     ESP_LOGI(kTag, "播放管道就绪（缓冲 %u KB）", (unsigned)(s_pipe.cap / 1024));
 }
 
@@ -788,6 +789,12 @@ bool tts_is_self_echo(const char* asr_text)
     }
     const int64_t now = esp_timer_get_time();
     const size_t la = std::strlen(asr_text);
+    // 打断类短指令永不判成回声（「停」「别说了」本来就只有 1~3 个字）
+    for (const char* keep : {"停", "闭嘴", "安静", "别说了", "小声点"}) {
+        if (std::strstr(asr_text, keep) != nullptr) {
+            return false;
+        }
+    }
     for (int i = 0; i < kSpokenHist; ++i) {
         const SpokenEntry& e = s_spoken[i];
         if (e.text[0] == '\0' || now - e.ts_us > kEchoWindowUs) {
@@ -799,10 +806,17 @@ bool tts_is_self_echo(const char* asr_text)
         }
         const size_t common = lcs_len(asr_text, la, e.text, lb);
         const size_t shorter = (la < lb) ? la : lb;
+        const size_t longer  = (la > lb) ? la : lb;
+        // ★ 必须"两边都像"才算自回声：
+        //   sim  = 公共子串占短文本的比例（原来只看这个）
+        //   cov  = 公共子串占长文本的比例
+        //   只按 sim 判断时，用户说「笑话」对上一轮播报「笑话来了，一只鸡过马路」，
+        //   sim = 100%，真实指令被丢掉。
         const float sim = (shorter > 0) ? static_cast<float>(common) / shorter : 0.0f;
-        if (sim >= kEchoSim) {
-            AMYAI_DIAGW(kTag, "自回声拦截：ASR\"%.40s\" 与播报\"%.40s\" 相似度 %.0f%%",
-                        asr_text, e.text, sim * 100.0f);
+        const float cov = (longer > 0) ? static_cast<float>(common) / longer : 0.0f;
+        if (sim >= kEchoSim && cov >= 0.5f) {
+            AMYAI_DIAGW(kTag, "自回声拦截：ASR\"%.40s\" 与播报\"%.40s\" 相似度 %.0f%%（覆盖 %.0f%%）",
+                        asr_text, e.text, sim * 100.0f, cov * 100.0f);
             return true;
         }
     }

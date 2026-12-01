@@ -16,9 +16,14 @@ namespace {
 
 constexpr const char* kTag = "audio";
 
-// 硬件固定参数（NS4168 功放 + 数字麦克风都接在 I2S 上，统一 44100Hz）
-constexpr int kHwRate = 44100;
-constexpr int kChunkFrames = 256;     // 每次写 I2S 的帧数
+// 采样率：统一到 16000（2026-12-01）
+//   ES8311 支持 8k~48k，44.1k 是历史包袱（老文档写"codec 只认 44.1k"是错的）。
+//   用 16k 后：麦克风不再需要 44.1k→16k 重采样，逐样本的浮点运算全省掉；
+//   TTS（24k）→16k 仍需一次重采样，但只在播放路径上。
+constexpr int kHwRate = 16000;
+constexpr int kChunkFrames = 256;     // 每次写 I2S 的帧数（16k 下 = 16ms）
+// 诊断：TX 写入不完整/超时的次数（>0 说明 I2S 供给断了 → 声音断续）
+uint32_t s_tx_bad = 0;
 
 i2s_chan_handle_t s_tx = nullptr;
 void (*s_pa_ctrl)(bool) = nullptr;
@@ -32,17 +37,19 @@ volatile int s_duck_pct = 100;        // 100 = 不降；30 = 降到 30%
 float s_treble = 0.15f;               // 高频提升系数，只做轻微补偿，避免染色
 
 // 响度增益：小喇叭音量有限，靠"增益 + tanh 压缩"提升听感响度（1.0 = 不增强）
-constexpr double kLoudnessGain = 1.0;   // 不额外加增益（会改变音色），音量靠 DAC 寄存器
+constexpr float kLoudnessGain = 1.0f;   // 不额外加增益（会改变音色），音量靠 DAC 寄存器
 volatile int s_preempt_prio = 1000;   // 大于此值的优先级会被打断（1000 = 不打断任何）
 volatile bool s_busy = false;
 volatile int s_current_prio = -1;
 
 int s_stream_prio = -1;
+int s_drain_ms = 100;                 // 播放结束后等 DMA 排空的时间（由 audio_hub_init 传入）
 int16_t s_out[kChunkFrames * 2];      // 立体声：每帧 2 个 int16（左右各一份）
 float s_prev_sample = 0.0f;           // 高频提升用的一阶差分状态
 
 // ★ 流式重采样要跨块保持相位，否则每块开头都会重复一个采样点（听感：周期性咔哒）
-double s_res_pos = 0.0;               // 相对当前输入块的位置（可为负，表示要接上一块末尾）
+//   float：S3 没有 double FPU
+float s_res_pos = 0.0f;               // 相对当前输入块的位置（可为负，表示要接上一块末尾）
 int16_t s_res_last = 0;               // 上一块最后一个输入样本
 
 // ---------------------------------------------------------------- AEC 参考信号
@@ -57,7 +64,7 @@ constexpr int kRefSize = kRefRate / 2;      // 0.5 秒
 //   16KB 常驻内部 RAM——内部 RAM 要留给 AFE 和加密库，这种大缓冲必须放 PSRAM。
 int16_t* s_ref = nullptr;
 volatile uint32_t s_ref_w = 0;              // 累计写入样本数（单调递增，取模用）
-double s_ref_phase = 0.0;                   // 44.1k -> 16k 抽取相位
+float s_ref_phase = 0.0f;                   // 抽取相位（16k→16k 时步长 1）
 
 void pa(bool on)
 {
@@ -66,65 +73,67 @@ void pa(bool on)
     }
 }
 
-// 线性插值重采样到 44100
+// 线性插值重采样到 kHwRate（现在 = 16000）
+// ★ 全部用 float：ESP32-S3 没有硬件 double FPU，double 是软件模拟，
+//   44100 样本/秒 × 十几次运算会白吃 10% 以上 CPU（实测卡顿的主因之一）。
 void write_resampled(const int16_t* pcm, size_t count, int src_rate, float* phase, bool* aborted)
 {
     if (count == 0) {
         return;
     }
-    const double step = (src_rate > 0) ? static_cast<double>(src_rate) / kHwRate : 1.0;
+    const float step = (src_rate > 0) ? static_cast<float>(src_rate) / kHwRate : 1.0f;
     int vol = (s_current_prio == AUDIO_PRIO_MUSIC) ? (s_volume * s_music_volume / 100) : s_volume;
     vol = vol * s_duck_pct / 100;      // 播报闪避（无闪避时 s_duck_pct=100，等价不动）
     const bool streaming = (s_stream_prio >= 0);
 
     // 流式播放时用跨块连续的相位；一次性播放每次从头开始
-    double pos = streaming ? s_res_pos : 0.0;
+    float pos = streaming ? s_res_pos : 0.0f;
     int filled = 0;
 
-    while (pos < static_cast<double>(count - 1)) {
+    while (pos < static_cast<float>(count - 1)) {
         if (*aborted) {
             return;
         }
         // pos 可能为负（跨块插值要借用上一块最后一个样本）
-        const int i0 = static_cast<int>(std::floor(pos));
-        const double frac = pos - i0;
+        const int i0 = static_cast<int>(std::floorf(pos));
+        const float frac = pos - static_cast<float>(i0);
         const int16_t a = (i0 < 0) ? (streaming ? s_res_last : pcm[0]) : pcm[i0];
         const int16_t b = (i0 + 1 < 0) ? (streaming ? s_res_last : pcm[0])
                                        : ((i0 + 1 >= static_cast<int>(count)) ? pcm[count - 1]
                                                                               : pcm[i0 + 1]);
-        double v = a + (b - a) * frac;
+        float v = static_cast<float>(a) + static_cast<float>(b - a) * frac;
 
         // 高频提升（一阶差分）：小喇叭低频重、高频弱，提一下辅音会清楚很多
         if (s_treble > 0.001f) {
-            const double boosted = v + s_treble * (v - s_prev_sample);
-            s_prev_sample = static_cast<float>(v);
+            const float boosted = v + s_treble * (v - s_prev_sample);
+            s_prev_sample = v;
             v = boosted;
         }
 
-        v = v * vol / 100.0;
+        v = v * static_cast<float>(vol) / 100.0f;
 
-        // ★ 响度提升：小喇叭本身音量有限，这里先加固定增益，
-        //   再用 tanh 软压缩把峰值压回满量程——听感上明显变响，又不会破音。
+        // ★ 响度提升：先加固定增益，再用 tanh 软压缩把峰值压回满量程
         v *= kLoudnessGain;
-        constexpr double kKnee = 32000.0;   // 只削真正的过载峰，不做压缩
-        const double abs_v = (v < 0) ? -v : v;
+        constexpr float kKnee = 32000.0f;   // 只削真正的过载峰，不做压缩
+        const float abs_v = (v < 0.0f) ? -v : v;
         if (abs_v > kKnee) {
-            const double room = 32767.0 - kKnee;
-            const double over = abs_v - kKnee;
-            const double out = kKnee + room * std::tanh(over / room);
-            v = (v < 0) ? -out : out;
+            constexpr float room = 32767.0f - kKnee;
+            const float over = abs_v - kKnee;
+            const float out = kKnee + room * tanhf(over / room);
+            v = (v < 0.0f) ? -out : out;
         }
-        if (v > 32767) v = 32767;
-        if (v < -32768) v = -32768;
+        if (v > 32767.0f) v = 32767.0f;
+        if (v < -32768.0f) v = -32768.0f;
 
         // ★ I2S 是立体声，必须左右声道各写一份（单声道数据要复制到两个 slot）
         s_out[filled * 2]     = static_cast<int16_t>(v);
         s_out[filled * 2 + 1] = static_cast<int16_t>(v);
 
         // ★ AEC 参考：把"实际送给喇叭的样本"抽取到 16k 存入环形缓冲
-        s_ref_phase += static_cast<double>(kRefRate) / kHwRate;
-        if (s_ref_phase >= 1.0) {
-            s_ref_phase -= 1.0;
+        //   现在 I2S 本身就是 16k，抽取步长为 1（每个样本都存）
+        s_ref_phase += static_cast<float>(kRefRate) / static_cast<float>(kHwRate);
+        if (s_ref_phase >= 1.0f) {
+            s_ref_phase -= 1.0f;
             if (s_ref != nullptr) {
                 s_ref[s_ref_w % kRefSize] = static_cast<int16_t>(v);
             }
@@ -134,7 +143,12 @@ void write_resampled(const int16_t* pcm, size_t count, int src_rate, float* phas
 
         if (filled >= kChunkFrames) {
             size_t written = 0;
-            i2s_channel_write(s_tx, s_out, filled * 2 * sizeof(int16_t), &written, pdMS_TO_TICKS(500));
+            const esp_err_t r = i2s_channel_write(s_tx, s_out, filled * 2 * sizeof(int16_t),
+                                                  &written, pdMS_TO_TICKS(500));
+            // 诊断：写不完整/超时 = TX DMA 断供（声音断续的直接证据）
+            if (r != ESP_OK || written != filled * 2 * sizeof(int16_t)) {
+                s_tx_bad = s_tx_bad + 1;
+            }
             filled = 0;
 
             if (s_current_prio > s_preempt_prio) {
@@ -148,11 +162,15 @@ void write_resampled(const int16_t* pcm, size_t count, int src_rate, float* phas
 
     if (filled > 0) {
         size_t written = 0;
-        i2s_channel_write(s_tx, s_out, filled * 2 * sizeof(int16_t), &written, pdMS_TO_TICKS(500));
+        const esp_err_t r = i2s_channel_write(s_tx, s_out, filled * 2 * sizeof(int16_t),
+                                              &written, pdMS_TO_TICKS(500));
+        if (r != ESP_OK || written != filled * 2 * sizeof(int16_t)) {
+            s_tx_bad = s_tx_bad + 1;
+        }
     }
 
     if (streaming) {
-        s_res_pos = pos - static_cast<double>(count);   // 相对下一块的起始偏移
+        s_res_pos = pos - static_cast<float>(count);   // 相对下一块的起始偏移
         s_res_last = pcm[count - 1];
     }
 }
@@ -197,8 +215,10 @@ static void keepalive_task(void*)
                 last_log_ms = now_ms;
             } else if (now_ms - last_log_ms >= 5000) {
                 last_log_ms = now_ms;
-                AMYAI_DIAGI(kTag, "[TX保活] 成功 %u 次 / 失败 %u 次（成功>0 说明 I2S 时钟在跑）",
-                            static_cast<unsigned>(ok_cnt), static_cast<unsigned>(fail_cnt));
+                AMYAI_DIAGI(kTag, "[TX保活] 成功 %u 次 / 失败 %u 次 / 播放写不完整 %u 次"
+                                 "（失败或写不完整 >0 = I2S 供给断了，声音会断续）",
+                            static_cast<unsigned>(ok_cnt), static_cast<unsigned>(fail_cnt),
+                            static_cast<unsigned>(s_tx_bad));
             }
             vTaskDelay(1);   // 让出 CPU，下一轮继续喂
         } else {
@@ -207,10 +227,11 @@ static void keepalive_task(void*)
     }
 }
 
-void audio_hub_init(i2s_chan_handle_t tx, void (*pa_ctrl)(bool))
+void audio_hub_init(i2s_chan_handle_t tx, void (*pa_ctrl)(bool), int drain_ms)
 {
     s_tx = tx;
     s_pa_ctrl = pa_ctrl;
+    s_drain_ms = (drain_ms > 0) ? drain_ms : 100;
 
     // AEC 参考环形缓冲放 PSRAM（16KB，别占内部 RAM）
     if (s_ref == nullptr) {
@@ -234,7 +255,8 @@ void audio_hub_init(i2s_chan_handle_t tx, void (*pa_ctrl)(bool))
     static bool started = false;
     if (!started) {
         started = true;
-        xTaskCreate(keepalive_task, "audio_keep", 2560, nullptr, 3, nullptr);
+        // 绑 core0：和播放任务同核，core1 留给采集+AFE
+        xTaskCreatePinnedToCore(keepalive_task, "audio_keep", 2560, nullptr, 3, nullptr, 0);
     }
 }
 
@@ -329,7 +351,8 @@ bool audio_hub_play_pcm(const int16_t* pcm, size_t count, int src_rate, int prio
         std::memset(s_out, 0, sizeof(s_out));
         size_t written = 0;
         i2s_channel_write(s_tx, s_out, sizeof(s_out), &written, pdMS_TO_TICKS(500));
-        vTaskDelay(pdMS_TO_TICKS(60));
+        // ★ 必须等 DMA 里剩下的音频真正放完再关功放，否则尾音被掐掉
+        vTaskDelay(pdMS_TO_TICKS(s_drain_ms));
     }
 
     pa(false);
@@ -389,7 +412,8 @@ void audio_hub_stream_end()
     std::memset(s_out, 0, sizeof(s_out));
     size_t written = 0;
     i2s_channel_write(s_tx, s_out, sizeof(s_out), &written, pdMS_TO_TICKS(500));
-    vTaskDelay(pdMS_TO_TICKS(60));
+    // ★ 同样要等 DMA 排空，否则 TTS 每句的尾音都会被切
+    vTaskDelay(pdMS_TO_TICKS(s_drain_ms));
     pa(false);
     s_busy = false;
     s_stream_prio = -1;
