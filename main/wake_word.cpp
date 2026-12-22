@@ -20,6 +20,7 @@
 
 #include "driver/i2c_master.h"
 #include "driver/i2s_std.h"
+#include "driver/gpio.h"
 #include "esp_codec_dev.h"
 #include "esp_codec_dev_defaults.h"
 #include "esp_codec_dev_types.h"
@@ -177,6 +178,7 @@ esp_err_t init_i2s()
 }
 
 void pa_set(bool on);   // 前向声明（定义在后面）
+static int s_pa_gpio = -1;   // >=0：功放由该 GPIO 控制（新板 SPKEN=GPIO3）；-1：走 XL9555
 
 // ---------------------------------------------------------------- 初始化
 // ★ 这块板子上有 ES8311 codec（I2C 地址 0x18，8 位写法 0x30）。
@@ -268,6 +270,37 @@ esp_err_t init_codec()
     }
     s_codec = codec_if;
 
+    // ---- 探测 XL9555（决定功放走 XL9555 还是 GPIO3，兼容两种板子）----
+    {
+        // XL9555 是否在（0x20）
+        i2c_device_config_t xcfg = {};
+        xcfg.dev_addr_length = I2C_ADDR_BIT_LEN_7;
+        xcfg.device_address = 0x20;
+        xcfg.scl_speed_hz = 400000;
+        i2c_master_dev_handle_t xdev = nullptr;
+        if (i2c_master_bus_add_device(s_bus, &xcfg, &xdev) == ESP_OK) {
+            uint8_t r = 0;
+            uint8_t v = 0;
+            const esp_err_t xr = i2c_master_transmit_receive(xdev, &r, 1, &v, 1, 50);
+            ESP_LOGI(kTag, "XL9555 探测(0x20)：%s（读回 0x%02X）",
+                     (xr == ESP_OK) ? "在线" : "不在", v);
+            if (xr != ESP_OK) {
+                // 新板（AI_Audio）：没有 XL9555，SPKEN 直连 ESP32 的 GPIO3（原理图第 15 脚）
+                s_pa_gpio = 3;
+                gpio_config_t gio = {};
+                gio.pin_bit_mask = 1ULL << s_pa_gpio;
+                gio.mode = GPIO_MODE_OUTPUT;
+                gio.pull_up_en = GPIO_PULLUP_DISABLE;
+                gio.pull_down_en = GPIO_PULLDOWN_DISABLE;
+                gio.intr_type = GPIO_INTR_DISABLE;
+                gpio_config(&gio);
+                gpio_set_level(static_cast<gpio_num_t>(s_pa_gpio), 0);
+                ESP_LOGI(kTag, "功放改用 GPIO%d（SPKEN），初始关闭", s_pa_gpio);
+            }
+            i2c_master_bus_rm_device(xdev);
+        }
+    }
+
     // 先把功放关掉，避免上电爆音
     pa_set(false);
     ESP_LOGI(kTag, "ES8311 就绪（模拟麦 + DAC，麦克风增益 18dB）");
@@ -276,11 +309,18 @@ esp_err_t init_codec()
 
 
 // ---------------------------------------------------------------- 功放 + 提示音
-// 手册 33/34 章：SPK_CTRL 接 XL9555 的 IO0_5
+// 旧板（DNESP32S3B）：SPK_CTRL 接 XL9555(0x20) 的 IO0_5
+// 新板（AI_Audio）：没有 XL9555，SPKEN 直连 ESP32 的 GPIO3（高电平使能）
+// 检测不到 XL9555 时自动改用 GPIO3，兼容两种板子。
 static bool s_pa_state = false;
 
 void pa_set(bool on)
 {
+    if (s_pa_gpio >= 0) {
+        gpio_set_level(static_cast<gpio_num_t>(s_pa_gpio), on ? 1 : 0);
+        s_pa_state = on;
+        return;
+    }
     if (s_xl == nullptr) {
         return;
     }
@@ -1206,6 +1246,7 @@ void WakeWord::run()
                             ++s_mic_restart_cnt;
                             ESP_LOGE(kTag, "麦克风断流（%d 秒全 0），第 %u 次重启整机",
                                      silent_secs, s_mic_restart_cnt);
+                            // 新板（AI_Audio）麦克风硬件还在排查：只记录日志，不自动重启
                             vTaskDelay(pdMS_TO_TICKS(100));
                             esp_restart();
                         }

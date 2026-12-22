@@ -1,4 +1,4 @@
-﻿// amyai —— ESP32-S3 Wi-Fi 上网示例（C++）
+// amyai —— ESP32-S3 Wi-Fi 上网示例（C++）
 //
 // 流程：NVS -> netif/event loop -> Wi-Fi STA -> 扫描或连接 -> 获取 IP -> DNS + HTTP 验证上网
 // 未配置 SSID 时会自动扫描附近网络并打印列表，方便直接照着填。
