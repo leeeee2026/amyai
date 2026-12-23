@@ -2,3 +2,4 @@ dependencies:
   espressif/cjson: "*"
   espressif/esp-sr: "^2.6.2"
   espressif/esp_codec_dev: "~1.6.2"
+  espressif/mdns: "^1.8.0"

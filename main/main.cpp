@@ -35,6 +35,7 @@
 #include "sdkconfig.h"
 
 #include "cJSON.h"
+#include "mdns.h"
 #include "asr_client.h"
 #include "diag.h"
 #include "llm_client.h"
@@ -295,6 +296,26 @@ void WifiStation::on_wifi_event(void* ctx, esp_event_base_t /*base*/, int32_t id
     }
 }
 
+// mDNS：让手机/电脑在同一 Wi-Fi 下用 http://amy.local/ 访问设备，不用记 IP。
+// 只在拿到 IP 后启动一次；断线重连不用重启 mDNS（组件会自己重新宣告）。
+static void start_mdns_once()
+{
+    static bool started = false;
+    if (started) {
+        return;
+    }
+    const esp_err_t err = mdns_init();
+    if (err != ESP_OK) {
+        ESP_LOGW(kTag, "mDNS 初始化失败: %s", esp_err_to_name(err));
+        return;
+    }
+    started = true;
+    mdns_hostname_set("amy");            // -> http://amy.local/
+    mdns_instance_name_set("Amyai 按摩椅");
+    mdns_service_add(nullptr, "_http", "_tcp", 80, nullptr, 0);
+    ESP_LOGI(kTag, "mDNS 已启动：http://amy.local/");
+}
+
 void WifiStation::on_ip_event(void* ctx, esp_event_base_t /*base*/, int32_t id, void* data)
 {
     auto* self = static_cast<WifiStation*>(ctx);
@@ -305,6 +326,7 @@ void WifiStation::on_ip_event(void* ctx, esp_event_base_t /*base*/, int32_t id, 
         self->retry_     = 0;
         ESP_LOGI(kTag, "已获取 IP: " IPSTR, IP2STR(&event->ip_info.ip));
         xEventGroupSetBits(self->ev_, kGotIpBit);
+        start_mdns_once();   // 手机同 Wi-Fi 下可用 http://amy.local/ 访问
     }
 }
 

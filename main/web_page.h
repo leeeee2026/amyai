@@ -281,7 +281,7 @@ body::before{content:"";position:fixed;inset:0;pointer-events:none;
     <div class="card" id="lanCard" style="display:none">
       <h2><span class="bar"></span>局域网访问</h2>
       <div class="row"><label>地址</label><input type="text" id="lanUrl" readonly style="color:#7DE7F7"></div>
-      <p class="tip">手机连同一个 Wi-Fi 后，在浏览器打开上面的地址即可进入本页面（修改身体信息、升级固件等），不用连设备热点。</p>
+      <p class="tip" id="lanTip">手机连同一个 Wi-Fi 后，在浏览器打开上面的地址即可进入本页面（修改身体信息、升级固件等），不用连设备热点。</p>
     </div>
   </section>
 
@@ -579,7 +579,8 @@ function renderWifi(){
   // 局域网访问地址：已连接且拿到 IP 才显示
   if($('lanCard')){
     if(ST.connected && ST.ip){
-      $('lanUrl').value = 'http://' + ST.ip + '/';
+      $('lanUrl').value = 'http://amy.local/';
+      $('lanTip').textContent = '手机连同一个 Wi-Fi 后，浏览器打开上面的地址即可进入本页面（修改身体信息、升级固件等）。如果打不开（部分安卓不支持 .local），改用 http://' + ST.ip + '/';
       $('lanCard').style.display = 'block';
     }else{
       $('lanCard').style.display = 'none';
