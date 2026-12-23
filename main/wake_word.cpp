@@ -40,6 +40,7 @@
 
 #include "prompt_zai_de.h"
 #include "audio_hub.h"
+#include "echo_ref_adc.h"
 #include "music_player.h"
 #include "tts_client.h"
 
@@ -1271,8 +1272,14 @@ void WakeWord::run()
                 if (ch >= 2) {
 #if CONFIG_AMYAI_AEC
                     bool ref_active = false;
+#if CONFIG_AMYAI_HW_ECHO_REF
+                    // 硬件回采：功放后信号经 ADC 采样，延迟主要是 ADC/滤波的固定延迟
+                    const int aec_delay = CONFIG_AMYAI_HW_ECHO_REF_DELAY_MS * kAfeRate / 1000;
+                    echo_ref_adc_pull(refbuf, need, aec_delay, &ref_active);
+#else
                     const int aec_delay = CONFIG_AMYAI_AEC_REF_DELAY_MS * kAfeRate / 1000;
                     audio_hub_ref_pull(refbuf, need, aec_delay, &ref_active);
+#endif
                     for (int i = 0; i < need; ++i) {
                         feed[i * 2]     = mono[i];
                         feed[i * 2 + 1] = refbuf[i];
@@ -1458,6 +1465,13 @@ bool WakeWord::start(OnWake on_wake, OnUtterance on_utterance)
     if (init_codec() != ESP_OK) return false;
     if (init_i2s() != ESP_OK) return false;
     if (init_afe() != ESP_OK) return false;
+
+#if CONFIG_AMYAI_AEC && CONFIG_AMYAI_HW_ECHO_REF
+    // 硬件回声回采：IO9（ADC1_CH8）采功放输出，作为 AEC 的参考信号
+    if (!echo_ref_adc_start(9, kAfeRate)) {
+        ESP_LOGE(kTag, "硬件回采启动失败（AEC 将没有参考信号）");
+    }
+#endif
 
     // I2S TX 已就绪，把功放开关交给 AudioHub 托管
     // ★ drain_ms 必须覆盖 I2S DMA 的缓冲深度（init_i2s: 8 个描述符 × 512 帧），

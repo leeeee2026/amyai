@@ -373,6 +373,24 @@ menu "Amyai 回声消除（AEC）"
             参考信号要相应往回退同样的时间，否则 AEC 对不齐、消不干净。
             调参方法：播报时看串口 AEC 诊断，如果残留回声大就微调这个值（每次 ±10ms）。
 
+    config AMYAI_HW_ECHO_REF
+        bool "硬件回声回采（IO9 ADC 采样功放输出）"
+        depends on AMYAI_AEC
+        default n
+        help
+            板上把喇叭输出（功放后）经分压、隔直、RC 滤波送到 ESP32 的 GPIO9（ADC1_CH8），
+            网络名 Mcu_ADC。打开后 AEC 的参考信号改用这一路 ADC 采样，
+            能包含功放/喇叭的非线性失真，比软件回采（DAC 数字信号）更接近真实回声。
+
+    config AMYAI_HW_ECHO_REF_DELAY_MS
+        int "硬件回采延迟补偿（毫秒）"
+        depends on AMYAI_HW_ECHO_REF
+        range 0 200
+        default 0
+        help
+            ADC 采的是功放之后的信号，和麦克风拾音基本同时，只差 ADC/滤波的固定延迟。
+            一般 0 附近，按实测微调。
+
     config AMYAI_BARGE_IN
         bool "支持打断（播报中直接说话可打断）"
         default y
