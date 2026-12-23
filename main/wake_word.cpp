@@ -374,6 +374,11 @@ void play_prompt()
     //      （用户还没开口窗口就关了，表现为"要说两次"）
     //   2) 恢复时 wake_pause_listening 会置 s_pause_end_us，
     //      后面的 500ms "AEC 收敛保护期"才有依据
+    // ★ 唤醒应答也要走"播放回避"（降到 40%）：
+    //   这条提示音是唤醒任务里同步播放的，播的时候主循环被挡住，
+    //   不会像 TTS 那条链路一样自动把 s_duck_pct 压到 40%，
+    //   结果就是唤醒应答比所有回复都响一大截。这里手动对齐。
+    audio_hub_set_duck(40);
     wake_pause_listening(true);
     audio_hub_play_pcm(kPromptZaiDe, kPromptZaiDeLen, slow_rate, AUDIO_PRIO_PROMPT);
     // ★ 等 I2S DMA 里的余音放完（93ms）再恢复录音：
@@ -381,6 +386,7 @@ void play_prompt()
     //   （参考信号已经没了），留着会被 VAD 当成人声。
     vTaskDelay(pdMS_TO_TICKS(120));
     wake_pause_listening(false);
+    audio_hub_set_duck(100);
 }
 
 // ---------------------------------------------------------------- AFE
