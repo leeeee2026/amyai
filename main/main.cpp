@@ -1748,19 +1748,17 @@ extern "C" void app_main(void)
             }
             const bool want = g_ap_client_connected;
 
-            // ---- HTTP 服务：手机连着就一直开着（页面随时可用）----
-            if (want && !http_on) {
+            // ---- HTTP 服务：开机常开（手机连家里 Wi-Fi 也能访问页面 / OTA）----
+            //   之前只在"有手机接入设备热点"时才启动，导致连上家里 Wi-Fi 后
+            //   用局域网 IP 或 amy.local 都打不开页面。
+            if (!http_on) {
                 if (web_portal_http_start()) {
                     http_on = true;
-                    ESP_LOGW(kTag, "手机接入：配置页已启动（语音继续运行）");
+                    ESP_LOGW(kTag, "配置页已启动（局域网 / 热点均可访问）");
                 } else {
                     // 启动失败（内存/端口）下一拍重试，不能把标志置上假装成功
                     ESP_LOGE(kTag, "配置页启动失败，稍后重试");
                 }
-            } else if (!want && http_on) {
-                web_portal_http_stop();
-                http_on = false;
-                ESP_LOGW(kTag, "手机断开：配置页已关闭");
             }
 
             // ---- 语音暂停只看"页面是否请求了配网模式" ----
