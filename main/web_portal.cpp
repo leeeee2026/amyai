@@ -272,6 +272,14 @@ esp_err_t handle_state(httpd_req_t* req)
     if (really_connected) {
         cJSON_AddStringToObject(o, "ssid", reinterpret_cast<const char*>(ap.ssid));
         cJSON_AddNumberToObject(o, "rssi", ap.rssi);
+        // 局域网地址：手机连同一个 Wi-Fi 后可以直接打开（不用连设备热点）
+        esp_netif_ip_info_t ip{};
+        esp_netif_t* n = sta_netif();
+        if (n != nullptr && esp_netif_get_ip_info(n, &ip) == ESP_OK && ip.ip.addr != 0) {
+            char buf[16];
+            std::snprintf(buf, sizeof(buf), IPSTR, IP2STR(&ip.ip));
+            cJSON_AddStringToObject(o, "ip", buf);
+        }
     }
     char* out = cJSON_PrintUnformatted(o);
     cJSON_Delete(o);
