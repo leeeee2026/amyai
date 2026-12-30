@@ -58,12 +58,26 @@ Copy-Item 'build\amyai.bin' $dst -Force
 $size = (Get-Item $dst).Length
 $sha  = (Get-FileHash $dst -Algorithm SHA256).Hash.ToLower()
 
+# 3.5) 音量素材（storage 分区资源包，OTA 一起更新）
+$assetSrc = 'E:\work\amyai\tools\volume_prompts.bin'
+$assetDst = Join-Path $ServeDir 'volume_prompts.bin'
+Copy-Item $assetSrc $assetDst -Force
+$assetSize = (Get-Item $assetDst).Length
+$assetSha  = (Get-FileHash $assetDst -Algorithm SHA256).Hash.ToLower()
+$fb = [System.IO.File]::ReadAllBytes($assetDst)
+$assetVer = [BitConverter]::ToUInt32($fb, 16)
+Write-Output "ASSET version=$assetVer size=$assetSize"
+
 # 4) 写清单
 $manifest = [ordered]@{
     version = $ver
     url     = "$BaseUrl/amyai.bin"
     size    = $size
     sha256  = $sha
+    asset_version = $assetVer
+    asset_url     = "$BaseUrl/volume_prompts.bin"
+    asset_size    = $assetSize
+    asset_sha256  = $assetSha
     built   = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
 }
 $json = $manifest | ConvertTo-Json
