@@ -363,31 +363,9 @@ menu "Amyai 回声消除（AEC）"
             默认开启（硬件回采 + AEC 已实测可用）；不需要时可在 menuconfig 里关闭。
             选择"任意人声打断"时会自动打开（见下方 select）。
 
-    config AMYAI_AEC_REF_DELAY_MS
-        int "参考信号延迟补偿（毫秒）"
-        depends on AMYAI_AEC
-        range 0 200
-        default 95
-        help
-            软件回采（DAC 数字信号）时生效；硬件回采启动失败也会退回这里。
-            麦克风听到喇叭的声音，比我们把数据写进 I2S 晚"DMA 缓冲 + 空气传播"这么久。
-            参考信号要相应往回退同样的时间，否则 AEC 对不齐、消不干净。
-            调参方法：播报时看串口 AEC 诊断，如果残留回声大就微调这个值（每次 ±10ms）。
-
-    config AMYAI_HW_ECHO_REF
-        bool "硬件回声回采（ADC 采样功放输出）"
-        default y
-        depends on AMYAI_AEC
-        help
-            板上把喇叭输出（功放后）经分压、中点偏置、RC 滤波送到 ESP32 的 GPIO9（ADC1_CH8），
-            网络名 Mcu_ADC。打开后 AEC 的参考信号改用这一路 ADC 采样，
-            能包含功放/喇叭的非线性失真，比软件回采（DAC 数字信号）更接近真实回声。
-            实测播放中 VAD 判人声占比从 86% 降到 18%。板子没有这条回采通路时请关闭，
-            会自动退回软件回采。
-
     config AMYAI_HW_ECHO_REF_GPIO
         int "硬件回采 GPIO（需支持 ADC1）"
-        depends on AMYAI_HW_ECHO_REF
+        depends on AMYAI_AEC
         range 1 20
         default 9
         help
@@ -396,7 +374,7 @@ menu "Amyai 回声消除（AEC）"
 
     config AMYAI_HW_ECHO_REF_DELAY_MS
         int "硬件回采延迟补偿（毫秒）"
-        depends on AMYAI_HW_ECHO_REF
+        depends on AMYAI_AEC
         range 0 200
         default 0
         help

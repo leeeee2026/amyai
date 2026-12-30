@@ -97,9 +97,6 @@ const esp_afe_sr_iface_t* s_afe = nullptr;
 esp_afe_sr_data_t* s_afe_data = nullptr;
 srmodel_list_t* s_models = nullptr;
 char s_model_name[64] = {0};
-#if CONFIG_AMYAI_AEC && CONFIG_AMYAI_HW_ECHO_REF
-bool s_hw_ref_ok = false;   // 硬件回采是否启动成功；失败退回软件回采
-#endif
 
 // ---------------------------------------------------------------- I2S
 esp_err_t init_i2s()
@@ -608,7 +605,6 @@ void WakeWord::run()
 #if CONFIG_AMYAI_BARGE_IN
     bool barge_ok = false;     // 当前是否允许打断（AEC 收敛后）
     int  barge_tick = 0;       // 10ms 节拍计数
-    int  echo_pk = 0;          // 播放期间的残余回声峰值基线（自适应）
     int64_t barge_last_us = 0; // 上次打断时刻（冷却用）
 #endif
 
@@ -621,7 +617,6 @@ void WakeWord::run()
     int64_t afe_speech_us = 0;      // 最近一次 VAD 判定为人声的时刻
     int vad_run_frames = 0;         // VAD 连续判为人声的帧数（每帧 32ms），打断判据
     bool afe_vad_now = false;       // 当前 VAD 帧的瞬时判定（人声/非人声），录音断句用
-    int64_t vad_last_speech_us = 0; // 最近一次 VAD 判定人声的时刻（闪避恢复用）
     int64_t playback_start_us = 0;  // 本次播放开始时刻（播报闪避只认"播放开始之后"的人声）
     bool was_playing = false;       // 上一拍是否在播放（上升沿记开始时刻）
     uint32_t afe_speech_cnt = 0;    // 累计人声帧（诊断）
@@ -855,18 +850,6 @@ void WakeWord::run()
                     const bool vad_says_speech = true;
 #endif
 
-#if CONFIG_AMYAI_BARGE_IN
-                    // 播放期间测"残余回声基线"：没被判成人声的块，把峰值慢慢平均进来。
-                    // 打断要求能量明显超过这个基线，避免 AEC 没消干净的回声触发打断。
-                    if (listen_paused) {
-                        if (!((pk > speech_pk_thresh) && vad_says_speech)) {
-                            echo_pk = (echo_pk > 0) ? ((echo_pk * 15 + pk) / 16) : pk;
-                        }
-                    } else {
-                        echo_pk = 0;   // 没在播就清空基线
-                    }
-#endif
-
                     if (total_chunks > 20) {
                         // ★ 纯 VAD 判据：不再要求能量超过自适应阈值。
                         //   能量阈值在麦克风削顶（播报时 32768）或环境骤变时会失真，
@@ -897,12 +880,6 @@ void WakeWord::run()
                             if (quiet_chunks < 0) {
                                 quiet_chunks = 0;
                             }
-#if CONFIG_AMYAI_BARGE_IN
-                            // ★ 打断判定改为"VAD 连续人声帧"，见 fetch 处的 vad_run_frames
-                            //   （播报时麦克风常被喇叭打到削顶 32768，能量基线和阈值全部失真，
-                            //    原来的 pk > echo_pk*2 永远不可能满足）
-                            (void)barge_window;
-#endif
                             if (speech_chunks >= (music_window_ ? 8 : 10)) {
                                 if (!speech_seen && music_window_) {
                                     ESP_LOGI(kTag, "音乐窗口：检测到人声（峰值 %d）", pk);
@@ -1287,18 +1264,9 @@ void WakeWord::run()
                 if (ch >= 2) {
 #if CONFIG_AMYAI_AEC
                     bool ref_active = false;
-#if CONFIG_AMYAI_HW_ECHO_REF
-                    if (s_hw_ref_ok) {
-                        // 硬件回采：功放后信号经 ADC 采样，延迟只有 ADC/滤波的固定延迟
-                        const int aec_delay = CONFIG_AMYAI_HW_ECHO_REF_DELAY_MS * kAfeRate / 1000;
-                        echo_ref_adc_pull(refbuf, need, aec_delay, &ref_active);
-                    } else
-#endif
-                    {
-                        // 软件回采（没开硬件回采，或硬件回采启动失败时的兜底）
-                        const int aec_delay = CONFIG_AMYAI_AEC_REF_DELAY_MS * kAfeRate / 1000;
-                        audio_hub_ref_pull(refbuf, need, aec_delay, &ref_active);
-                    }
+                    // 硬件回采（ADC 采功放输出）；ADC 启动失败时 pull 输出全 0
+                    const int aec_delay = CONFIG_AMYAI_HW_ECHO_REF_DELAY_MS * kAfeRate / 1000;
+                    echo_ref_adc_pull(refbuf, need, aec_delay, &ref_active);
                     for (int i = 0; i < need; ++i) {
                         feed[i * 2]     = mono[i];
                         feed[i * 2 + 1] = refbuf[i];
@@ -1341,7 +1309,6 @@ void WakeWord::run()
                         // ★ 播报闪避（2026-12-30 改）：播放时默认 100% 正常音量，
                         //   VAD 判到人声才压到 50%（保持 1 秒），由主循环 10ms 节拍统一设置。
                         //   硬件回采 AEC 生效后，回采/回声已能消干净，无需全程压到 40%。
-                        vad_last_speech_us = esp_timer_get_time();
                         // 泄漏积分：有人声 +1，没声 -1，容忍字间掉音（连续判据会被抖动打断）
                         if (vad_run_frames < 20) {
                             ++vad_run_frames;
@@ -1353,7 +1320,7 @@ void WakeWord::run()
 #if CONFIG_AMYAI_BARGE_VOICE
                     // ★ 打断：VAD 连续判为人声够久 → 停播放 + 停合成
                     //   不用能量阈值：播报时麦克风会被喇叭声打到削顶 32768，
-                    //   能量基线和阈值全部失真（echo_pk*2 超过满量程，永远不可能满足）。
+                    //   能量基线和阈值全部失真。
                     //   VADNet 本身分得很准（只放 TTS 时 0 帧，用户说话时明显上升）。
                     {
                         const int need_frames = (CONFIG_AMYAI_BARGE_MIN_MS + 63) / 32;   // 泄漏积分阈值
@@ -1484,17 +1451,13 @@ bool WakeWord::start(OnWake on_wake, OnUtterance on_utterance)
     if (init_i2s() != ESP_OK) return false;
     if (init_afe() != ESP_OK) return false;
 
-#if CONFIG_AMYAI_AEC && CONFIG_AMYAI_HW_ECHO_REF
-    // 硬件回声回采：IO9（ADC1_CH8）采功放输出，作为 AEC 的参考信号
-    s_hw_ref_ok = echo_ref_adc_start(CONFIG_AMYAI_HW_ECHO_REF_GPIO, kAfeRate);
-    if (s_hw_ref_ok) {
+#if CONFIG_AMYAI_AEC
+    // 硬件回声回采：ADC1 采功放输出，作为 AEC 的参考信号
+    if (echo_ref_adc_start(CONFIG_AMYAI_HW_ECHO_REF_GPIO, kAfeRate)) {
         ESP_LOGI(kTag, "AEC 参考源：硬件回采 IO%d（ADC1）", CONFIG_AMYAI_HW_ECHO_REF_GPIO);
     } else {
-        ESP_LOGW(kTag, "硬件回采启动失败，AEC 退回软件回采（延迟 %d ms）",
-                 CONFIG_AMYAI_AEC_REF_DELAY_MS);
+        ESP_LOGE(kTag, "硬件回采启动失败：AEC 没有参考信号，回声消不掉");
     }
-#elif CONFIG_AMYAI_AEC
-    ESP_LOGI(kTag, "AEC 参考源：软件回采（延迟 %d ms）", CONFIG_AMYAI_AEC_REF_DELAY_MS);
 #endif
 
     // I2S TX 已就绪，把功放开关交给 AudioHub 托管
@@ -1547,22 +1510,9 @@ const int16_t* wake_afe_pcm(size_t* samples)
     return s_afe_pcm + s_afe_pcm_start;
 }
 
-// ===== TEMP-DIAG（测完删除）：播放期间 VAD 人声帧数（调 AEC 用）=====
-void wake_diag_vad_reset()
-{
-    s_diag_vad_speech = 0;
-    s_diag_vad_total = 0;
-}
-
 // 最近这段录音是不是"播放窗口"里录的（音乐/TTS 播放中）。
 // main 据此只做本地播放指令匹配，不送云端。
 bool wake_last_utterance_from_playback()
 {
     return s_utt_from_playback;
-}
-
-void wake_diag_vad_get(uint32_t* speech, uint32_t* total)
-{
-    if (speech != nullptr) *speech = s_diag_vad_speech;
-    if (total != nullptr) *total = s_diag_vad_total;
 }

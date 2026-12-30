@@ -200,7 +200,7 @@ int echo_ref_adc_pull(int16_t* out, int n, int delay_samples, bool* active)
         *active = playing;
     }
     if (s_ring == nullptr || !s_running || !playing) {
-        // 没在播放时参考信号置 0（和软件回采一致，AEC 不会把 ADC 底噪当回声）
+        // 没在播放时参考信号置 0（AEC 不会把 ADC 底噪当回声）
         std::memset(out, 0, static_cast<size_t>(n) * sizeof(int16_t));
         return n;
     }

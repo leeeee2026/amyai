@@ -43,7 +43,7 @@ SPK1+（功放 U1 的 VoP）
 `wake_word.cpp` 里：
 
 - 启动时 `echo_ref_adc_start(CONFIG_AMYAI_HW_ECHO_REF_GPIO, kAfeRate)`，
-  失败打日志并退回软件回采。
+  失败打日志（AEC 将没有参考信号，回声消不掉）。
 - AFE 输入 `"MR"`（麦克风 + 参考），AEC 打开。
 - 启动日志：`AEC 参考源：硬件回采 IO9（ADC1）`。
 
@@ -52,10 +52,13 @@ SPK1+（功放 U1 的 VoP）
 | 符号 | 默认 | 说明 |
 |---|---|---|
 | `AMYAI_AEC` | **y** | 声学回声消除 |
-| `AMYAI_HW_ECHO_REF` | **y** | 硬件回采；板子没有回采通路时关掉，自动退回软件回采 |
 | `AMYAI_HW_ECHO_REF_GPIO` | 9 | 回采 GPIO（必须 ADC1） |
 | `AMYAI_HW_ECHO_REF_DELAY_MS` | 0 | 硬件回采延迟补偿 |
-| `AMYAI_AEC_REF_DELAY_MS` | 95 | 软件回采（含硬件回采失败的兜底） |
+
+> 2026-12-30 清理：硬件回采可用后，删掉了旧的软件回采（`audio_hub_ref_pull()`、
+> `audio_hub` 里的 0.5s DAC 参考环形缓冲、`AMYAI_AEC_REF_DELAY_MS`、`AMYAI_HW_ECHO_REF`
+> 开关）和一批硬件回采前留下的死代码（`wake_diag_vad_*`、`echo_pk`、`vad_last_speech_us`）。
+> 现在 AEC 的参考源**只有硬件回采**；ADC 启动失败时参考信号为 0。
 
 ## 五、同批修的麦克风门限（新板电平低）
 

@@ -6,7 +6,6 @@
 #include <cstdlib>
 #include <cstring>
 
-#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -52,20 +51,7 @@ float s_prev_sample = 0.0f;           // 高频提升用的一阶差分状态
 float s_res_pos = 0.0f;               // 相对当前输入块的位置（可为负，表示要接上一块末尾）
 int16_t s_res_last = 0;               // 上一块最后一个输入样本
 
-// ---------------------------------------------------------------- AEC 参考信号
-// 送给喇叭的**最终波形**（已经过音量/高频/限幅处理）留一份到环形缓冲，
-// 采样率抽取到 16kHz（AFE 的工作频率），供 AEC 做回声消除。
-//   - 必须取"处理之后"的信号：AEC 要建模的是 DAC→喇叭→空气→麦克风 这条路径，
-//     参考信号必须等于实际播放的数字波形
-//   - 环形长度 0.5 秒，足够覆盖 I2S DMA + 声传播 + 麦克风采集的延迟
-constexpr int kRefRate = 16000;
-constexpr int kRefSize = kRefRate / 2;      // 0.5 秒
-// ★ 指向 PSRAM（audio_hub_init 里分配）。原来是 int16_t s_ref[kRefSize]，
-//   16KB 常驻内部 RAM——内部 RAM 要留给 AFE 和加密库，这种大缓冲必须放 PSRAM。
-int16_t* s_ref = nullptr;
-volatile uint32_t s_ref_w = 0;              // 累计写入样本数（单调递增，取模用）
-float s_ref_phase = 0.0f;                   // 抽取相位（16k→16k 时步长 1）
-
+// ---------------------------------------------------------------- 播放控制
 void pa(bool on)
 {
     if (s_pa_ctrl != nullptr) {
@@ -151,17 +137,6 @@ void write_resampled(const int16_t* pcm, size_t count, int src_rate, float* phas
         // ★ I2S 是立体声，必须左右声道各写一份（单声道数据要复制到两个 slot）
         s_out[filled * 2]     = static_cast<int16_t>(v);
         s_out[filled * 2 + 1] = static_cast<int16_t>(v);
-
-        // ★ AEC 参考：把"实际送给喇叭的样本"抽取到 16k 存入环形缓冲
-        //   现在 I2S 本身就是 16k，抽取步长为 1（每个样本都存）
-        s_ref_phase += static_cast<float>(kRefRate) / static_cast<float>(kHwRate);
-        if (s_ref_phase >= 1.0f) {
-            s_ref_phase -= 1.0f;
-            if (s_ref != nullptr) {
-                s_ref[s_ref_w % kRefSize] = static_cast<int16_t>(v);
-            }
-            s_ref_w = s_ref_w + 1;      // volatile 不能用 ++（C++20 已弃用）
-        }
         ++filled;
 
         if (filled >= kChunkFrames) {
@@ -256,19 +231,6 @@ void audio_hub_init(i2s_chan_handle_t tx, void (*pa_ctrl)(bool), int drain_ms)
     s_pa_ctrl = pa_ctrl;
     s_drain_ms = (drain_ms > 0) ? drain_ms : 100;
 
-    // AEC 参考环形缓冲放 PSRAM（16KB，别占内部 RAM）
-    if (s_ref == nullptr) {
-        s_ref = static_cast<int16_t*>(heap_caps_malloc(kRefSize * sizeof(int16_t),
-                                                       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-        if (s_ref == nullptr) {
-            s_ref = static_cast<int16_t*>(malloc(kRefSize * sizeof(int16_t)));
-        }
-        if (s_ref == nullptr) {
-            ESP_LOGE(kTag, "AEC 参考缓冲分配失败（AEC 将不可用）");
-        } else {
-            ESP_LOGI(kTag, "AEC 参考缓冲：%d 字节（PSRAM）", kRefSize * 2);
-        }
-    }
     if (s_lock == nullptr) {
         s_lock = xSemaphoreCreateMutex();
     }
@@ -443,45 +405,4 @@ void audio_hub_stream_end()
     s_current_prio = -1;
     s_preempt_prio = 1000;
     xSemaphoreGive(s_lock);
-}
-// ---------------------------------------------------------------- AEC 参考信号接口
-// 取 n 个参考样本，时间上落后当前播放点 delay_samples 个（16k）。
-// 麦克风听到的声音比我们写 I2S 晚 "DMA + 声传播" 这么久，所以参考要往回退。
-// 没在播放时直接给静音：否则会一直返回上次播放的尾巴，AEC 反而会"消掉"人声。
-int audio_hub_ref_pull(int16_t* out, int n, int delay_samples, bool* active)
-{
-    if (out == nullptr || n <= 0) {
-        return 0;
-    }
-    const bool playing = s_busy;
-    if (active != nullptr) {
-        *active = playing;
-    }
-    if (!playing || delay_samples < 0) {
-        std::memset(out, 0, static_cast<size_t>(n) * sizeof(int16_t));
-        return n;
-    }
-    if (s_ref == nullptr) {
-        std::memset(out, 0, static_cast<size_t>(n) * sizeof(int16_t));
-        return n;
-    }
-    const uint32_t head = s_ref_w;
-    const int64_t start = static_cast<int64_t>(head) - delay_samples - n;
-    for (int i = 0; i < n; ++i) {
-        const int64_t idx = start + i;
-        if (idx < 0) {
-            out[i] = 0;                                  // 还没开始播
-        } else if (static_cast<uint32_t>(idx) + kRefSize < head) {
-            out[i] = 0;                                  // 太旧，已被覆盖
-        } else {
-            out[i] = s_ref[static_cast<uint32_t>(idx) % kRefSize];
-        }
-    }
-    return n;
-}
-
-// 参考信号缓冲的写入进度（诊断用：为 0 说明从没播过声音）
-uint32_t audio_hub_ref_head()
-{
-    return s_ref_w;
 }

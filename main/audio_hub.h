@@ -59,12 +59,3 @@ void audio_hub_stream_end();
 
 // 当前是否正在播放（任何优先级）
 bool audio_hub_busy();
-
-// ---------------------------------------------------------------- AEC 参考信号
-// 取 n 个"实际送给喇叭的样本"（已完成音量/音效/限幅处理），采样率 16kHz。
-// delay_samples：参考点要落后当前播放进度多少个样本（补偿 DMA + 声传播延迟）。
-// out_active 返回当前是否真的在播放；没在播放时输出全 0。
-int audio_hub_ref_pull(int16_t* out, int n, int delay_samples, bool* out_active);
-
-// 参考信号累计写入的样本数（诊断：一直是 0 说明从没播过声音）
-uint32_t audio_hub_ref_head();
