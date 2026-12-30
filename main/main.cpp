@@ -1157,6 +1157,8 @@ extern "C" void app_main(void)
                 size_t afe_len = 0;
                 const int16_t* afe_pcm = wake_afe_pcm(&afe_len);
                 std::string local_cmd;
+                // 播放窗口放宽到 0.33：播报叠加回声后「停下」置信度偏低，0.40 实测命中不了
+                // （延迟 0.40 -> 0.33 后「暂停按摩」以 0.72 命中）。普通对话仍用默认 0.40。
                 const bool hit = (afe_pcm != nullptr &&
                                   local_asr_recognize(afe_pcm, afe_len, &local_cmd, 0.33f));
                 if (hit) {

@@ -97,6 +97,9 @@ const esp_afe_sr_iface_t* s_afe = nullptr;
 esp_afe_sr_data_t* s_afe_data = nullptr;
 srmodel_list_t* s_models = nullptr;
 char s_model_name[64] = {0};
+#if CONFIG_AMYAI_AEC && CONFIG_AMYAI_HW_ECHO_REF
+bool s_hw_ref_ok = false;   // 硬件回采是否启动成功；失败退回软件回采
+#endif
 
 // ---------------------------------------------------------------- I2S
 esp_err_t init_i2s()
@@ -1273,13 +1276,17 @@ void WakeWord::run()
 #if CONFIG_AMYAI_AEC
                     bool ref_active = false;
 #if CONFIG_AMYAI_HW_ECHO_REF
-                    // 硬件回采：功放后信号经 ADC 采样，延迟主要是 ADC/滤波的固定延迟
-                    const int aec_delay = CONFIG_AMYAI_HW_ECHO_REF_DELAY_MS * kAfeRate / 1000;
-                    echo_ref_adc_pull(refbuf, need, aec_delay, &ref_active);
-#else
-                    const int aec_delay = CONFIG_AMYAI_AEC_REF_DELAY_MS * kAfeRate / 1000;
-                    audio_hub_ref_pull(refbuf, need, aec_delay, &ref_active);
+                    if (s_hw_ref_ok) {
+                        // 硬件回采：功放后信号经 ADC 采样，延迟只有 ADC/滤波的固定延迟
+                        const int aec_delay = CONFIG_AMYAI_HW_ECHO_REF_DELAY_MS * kAfeRate / 1000;
+                        echo_ref_adc_pull(refbuf, need, aec_delay, &ref_active);
+                    } else
 #endif
+                    {
+                        // 软件回采（没开硬件回采，或硬件回采启动失败时的兜底）
+                        const int aec_delay = CONFIG_AMYAI_AEC_REF_DELAY_MS * kAfeRate / 1000;
+                        audio_hub_ref_pull(refbuf, need, aec_delay, &ref_active);
+                    }
                     for (int i = 0; i < need; ++i) {
                         feed[i * 2]     = mono[i];
                         feed[i * 2 + 1] = refbuf[i];
@@ -1468,9 +1475,15 @@ bool WakeWord::start(OnWake on_wake, OnUtterance on_utterance)
 
 #if CONFIG_AMYAI_AEC && CONFIG_AMYAI_HW_ECHO_REF
     // 硬件回声回采：IO9（ADC1_CH8）采功放输出，作为 AEC 的参考信号
-    if (!echo_ref_adc_start(9, kAfeRate)) {
-        ESP_LOGE(kTag, "硬件回采启动失败（AEC 将没有参考信号）");
+    s_hw_ref_ok = echo_ref_adc_start(CONFIG_AMYAI_HW_ECHO_REF_GPIO, kAfeRate);
+    if (s_hw_ref_ok) {
+        ESP_LOGI(kTag, "AEC 参考源：硬件回采 IO%d（ADC1）", CONFIG_AMYAI_HW_ECHO_REF_GPIO);
+    } else {
+        ESP_LOGW(kTag, "硬件回采启动失败，AEC 退回软件回采（延迟 %d ms）",
+                 CONFIG_AMYAI_AEC_REF_DELAY_MS);
     }
+#elif CONFIG_AMYAI_AEC
+    ESP_LOGI(kTag, "AEC 参考源：软件回采（延迟 %d ms）", CONFIG_AMYAI_AEC_REF_DELAY_MS);
 #endif
 
     // I2S TX 已就绪，把功放开关交给 AudioHub 托管
