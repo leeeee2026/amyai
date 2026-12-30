@@ -810,21 +810,21 @@ void WakeWord::run()
                     } else if (pk < noise_pk * 2) {
                         noise_pk = (noise_pk * 31 + pk) / 32;
                     }
-                    if (noise_pk < 800) noise_pk = 800;
+                    if (noise_pk < 250) noise_pk = 250;
                     if (pk > dbg_pk_max) dbg_pk_max = pk;
 
                     // 说话阈值：要明显高于底噪，但别高到把人声挡掉。
-                    // 2026-11-29 实测（18dB 增益）：底噪峰值 110~560，说话峰值 2500~4300
-                    // （偶尔到 14000）。所以取 max(底噪*2, 1500) ≈ 1600：
-                    // 比底噪高 3 倍以上，比最轻的人声低 1.5 倍。
-                    // 之前取 max(底噪*3, 2200)=2400 正好卡在人声下沿，
-                    // 导致 6 秒录音只累计到 80ms 语音，整段被当噪声丢掉（"要说好几次"）。
+                    // 2026-11-29 实测（旧板 18dB 增益）：底噪峰值 110~560，说话峰值 2500~4300。
+                    // 2026-12-30 新板（硬件回采改版）实测：空闲峰值 ~330、说话峰值 1100~1500，
+                    // 比旧板低 7~10 倍；原阈值 max(底噪*2, 1500) 和底噪下限 800 会让新板
+                    // 「一个字都判不成语音」→ 录音不送 ASR（"讲个笑话"没反应）。
+                    // 现在下限/阈值随实测下调，底噪自适应仍按 2 倍留余量。
                     const int speech_pk_thresh = music_window_
-                                                     ? ((noise_pk * 3 > 3500) ? (noise_pk * 3) : 3500)
-                                                     : ((noise_pk * 2 > 1500) ? (noise_pk * 2) : 1500);
+                                                     ? ((noise_pk * 3 > 2000) ? (noise_pk * 3) : 2000)
+                                                     : ((noise_pk * 2 > 600) ? (noise_pk * 2) : 600);
                     const int quiet_pk_thresh = music_window_
-                                                    ? ((noise_pk * 2 > 1800) ? (noise_pk * 2) : 1800)
-                                                    : ((noise_pk * 2 > 2000) ? (noise_pk * 2) : 2000);
+                                                    ? ((noise_pk * 2 > 1000) ? (noise_pk * 2) : 1000)
+                                                    : ((noise_pk * 2 > 700) ? (noise_pk * 2) : 700);
 
 #if CONFIG_AMYAI_VAD_GATE
                     // 人声门控：能量要达标，同时最近 N 毫秒内人声检测报过人声。

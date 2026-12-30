@@ -1157,7 +1157,8 @@ extern "C" void app_main(void)
                 size_t afe_len = 0;
                 const int16_t* afe_pcm = wake_afe_pcm(&afe_len);
                 std::string local_cmd;
-                const bool hit = (afe_pcm != nullptr && local_asr_recognize(afe_pcm, afe_len, &local_cmd));
+                const bool hit = (afe_pcm != nullptr &&
+                                  local_asr_recognize(afe_pcm, afe_len, &local_cmd, 0.33f));
                 if (hit) {
                     // 1) 音量
                     if (local_cmd.find("volume_up") != std::string::npos) {
