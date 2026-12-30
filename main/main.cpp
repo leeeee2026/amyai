@@ -925,6 +925,24 @@ static WakeWord* wake_ptr() { return g_wake_ptr; }
 // ---------------------------------------------------------------------------
 
 // 云端控制指令里的音量类：set_volume / adjust_volume / query_volume
+// ★ 模型偶尔会把指令名写成 "intent":"adjust_volume"（漏了 cmd 字段，
+//   实测「调大一点」返回 {"intent":"adjust_volume","delta":10,...}），
+//   这里 cmd 和 intent 两处都认，避免整条指令被 [校验][REJECT]。
+static const char* volume_cmd_name(cJSON* root)
+{
+    for (const char* key : {"cmd", "intent"}) {
+        cJSON* c = cJSON_GetObjectItem(root, key);
+        if (cJSON_IsString(c)) {
+            const char* s = c->valuestring;
+            if (std::strcmp(s, "set_volume") == 0 || std::strcmp(s, "adjust_volume") == 0 ||
+                std::strcmp(s, "query_volume") == 0) {
+                return s;
+            }
+        }
+    }
+    return nullptr;
+}
+
 static bool is_volume_cmd_json(const char* json)
 {
     if (json == nullptr) {
@@ -934,14 +952,7 @@ static bool is_volume_cmd_json(const char* json)
     if (root == nullptr) {
         return false;
     }
-    cJSON* c = cJSON_GetObjectItem(root, "cmd");
-    bool yes = false;
-    if (cJSON_IsString(c)) {
-        const char* cmd = c->valuestring;
-        yes = (std::strcmp(cmd, "set_volume") == 0) ||
-              (std::strcmp(cmd, "adjust_volume") == 0) ||
-              (std::strcmp(cmd, "query_volume") == 0);
-    }
+    const bool yes = (volume_cmd_name(root) != nullptr);
     cJSON_Delete(root);
     return yes;
 }
@@ -956,8 +967,10 @@ static bool volume_cmd_apply(const char* json)
     if (root == nullptr) {
         return false;
     }
-    cJSON* c = cJSON_GetObjectItem(root, "cmd");
-    const char* cmd = cJSON_IsString(c) ? c->valuestring : "";
+    const char* cmd = volume_cmd_name(root);
+    if (cmd == nullptr) {
+        cmd = "";
+    }
     bool ok = true;
     if (std::strcmp(cmd, "set_volume") == 0) {
         cJSON* lv = cJSON_GetObjectItem(root, "level");
@@ -1566,17 +1579,25 @@ extern "C" void app_main(void)
                     if (!ctrl_mode) {
                         const char* intent = llm_stream_intent();
                         const char* cmd = llm_stream_command();
-                        if (intent != nullptr && std::strcmp(intent, "control") == 0 &&
-                            cmd != nullptr && cmd[0] != '\0' &&
-                            std::strstr(cmd, "\"actions\"") == nullptr) {   // 多动作走原来的路径
+                        // 模型偶尔把音量指令写成 intent="adjust_volume"（没有 cmd），
+                        // 也按控制类处理，走设备本地音量逻辑
+                        const bool vol_intent =
+                            (intent != nullptr) &&
+                            (std::strcmp(intent, "set_volume") == 0 ||
+                             std::strcmp(intent, "adjust_volume") == 0 ||
+                             std::strcmp(intent, "query_volume") == 0);
+                        if (cmd != nullptr && cmd[0] != '\0' &&
+                            std::strstr(cmd, "\"actions\"") == nullptr &&   // 多动作走原来的路径
+                            ((intent != nullptr && std::strcmp(intent, "control") == 0) || vol_intent)) {
                             ctrl_mode = true;
                             ctrl_cmd = cmd;
                             ctrl_volume = is_volume_cmd_json(cmd);
                             if (ctrl_volume) {
                                 // 音量：设备自己执行，不下发主控
                                 ctrl_ack = volume_cmd_apply(cmd);
-                                ESP_LOGI(kTag, "【控制】音量本地执行（%s）：%s",
-                                         ctrl_ack ? "ok" : "失败", cmd);
+                                ESP_LOGI(kTag, "【控制】音量本地执行（%s%s）：%s",
+                                         ctrl_ack ? "ok" : "失败",
+                                         vol_intent ? "，intent 写法" : "", cmd);
                             } else {
 #if CONFIG_AMYAI_CMD_WAIT_ACK
                                 ctrl_ack = validate_command(cmd) && uart_link_send_command(cmd);

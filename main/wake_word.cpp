@@ -378,11 +378,9 @@ void play_prompt()
     //      （用户还没开口窗口就关了，表现为"要说两次"）
     //   2) 恢复时 wake_pause_listening 会置 s_pause_end_us，
     //      后面的 500ms "AEC 收敛保护期"才有依据
-    // ★ 唤醒应答也要走"播放回避"（降到 40%）：
-    //   这条提示音是唤醒任务里同步播放的，播的时候主循环被挡住，
-    //   不会像 TTS 那条链路一样自动把 s_duck_pct 压到 40%，
-    //   结果就是唤醒应答比所有回复都响一大截。这里手动对齐。
-    audio_hub_set_duck(40);
+    // ★ 唤醒应答和正常播放一致：不再额外压到 40%
+    //   （播报闪避现在只在 VAD 听到人声时触发，播放时默认 100%）
+    audio_hub_set_duck(100);
     wake_pause_listening(true);
     audio_hub_play_pcm(kPromptZaiDe, kPromptZaiDeLen, slow_rate, AUDIO_PRIO_PROMPT);
     // ★ 等 I2S DMA 里的余音放完（93ms）再恢复录音：
@@ -624,6 +622,8 @@ void WakeWord::run()
     int vad_run_frames = 0;         // VAD 连续判为人声的帧数（每帧 32ms），打断判据
     bool afe_vad_now = false;       // 当前 VAD 帧的瞬时判定（人声/非人声），录音断句用
     int64_t vad_last_speech_us = 0; // 最近一次 VAD 判定人声的时刻（闪避恢复用）
+    int64_t playback_start_us = 0;  // 本次播放开始时刻（播报闪避只认"播放开始之后"的人声）
+    bool was_playing = false;       // 上一拍是否在播放（上升沿记开始时刻）
     uint32_t afe_speech_cnt = 0;    // 累计人声帧（诊断）
     uint32_t afe_frame_cnt  = 0;    // 累计帧（诊断）
     uint32_t vad_reject_cnt = 0;    // 因 VAD 否决而丢弃的"响但不似人声"次数（诊断）
@@ -729,12 +729,24 @@ void WakeWord::run()
                     vad_run_frames = 0;
                 }
 #endif
-                // 播放中把音量压到 40%（给麦克风留余地），播完恢复
+                // 播放时默认「正常音量」，不压低；只有 VAD 判到人声（用户开口）才压到 50%，
+                // 人声消失后再保持 1 秒恢复 100%（防 VAD 抖动导致音量忽大忽小）。
+                // ★ 只认「本次播放开始之后」的人声：用户刚说完指令、紧接着的回复/提示音
+                //   不应该被上一句话的 VAD 尾音压住（否则回复开头 1~2 秒还是小声）。
                 if (!playback_window) {
                     barge_done = false;   // 播报结束，下一轮可以再次打断
                     audio_hub_set_duck(100);
+                    was_playing = false;
                 } else {
-                    audio_hub_set_duck(40);
+                    const int64_t now_us = esp_timer_get_time();
+                    if (!was_playing) {
+                        was_playing = true;
+                        playback_start_us = now_us;
+                    }
+                    const bool voice_recent =
+                        (afe_speech_us > playback_start_us) &&
+                        (now_us - afe_speech_us < 1000LL * 1000);
+                    audio_hub_set_duck(voice_recent ? 50 : 100);
                 }
             }
 #if CONFIG_AMYAI_BARGE_VOICE
@@ -1326,10 +1338,9 @@ void WakeWord::run()
                         // ★ 打断判定用"VAD 连续人声帧数"，不用能量：
                         //   播报时麦克风经常被喇叭声打到削顶(32768)，能量基线和阈值全失真，
                         //   但 VADNet 只放 TTS 时是 0 帧、用户说话时明显上升，判得很准。
-                        // ★ 播报闪避已停用（2026-11 实测）：
-                        //   它会破坏 AEC 的增益模型——音量一降，自适应滤波器就要重新收敛，
-                        //   这几十毫秒里回声漏得更多，反而让 VAD 误判人声 → 误打断。
-                        //   固定音量下 AEC 才稳定。接口保留，将来换硬件 AEC 可再启用。
+                        // ★ 播报闪避（2026-12-30 改）：播放时默认 100% 正常音量，
+                        //   VAD 判到人声才压到 50%（保持 1 秒），由主循环 10ms 节拍统一设置。
+                        //   硬件回采 AEC 生效后，回采/回声已能消干净，无需全程压到 40%。
                         vad_last_speech_us = esp_timer_get_time();
                         // 泄漏积分：有人声 +1，没声 -1，容忍字间掉音（连续判据会被抖动打断）
                         if (vad_run_frames < 20) {
