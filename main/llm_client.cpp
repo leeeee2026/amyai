@@ -75,6 +75,10 @@ set_leg_rest angle:0-90        adjust_leg_rest delta:-30..30
 set_time minutes:5-60
 set_program program:sleep|relax|neck|back|waist|leg|foot|full|office|sport|stretch|heat|zero_g|knead|tap|shiatsu|morning|night|elder|female|male|quick|deep|gentle
 query_status（状态查询输出 {"intent":"control","cmd":"query_status"}）
+set_volume level:0-100         adjust_volume delta:-30..30
+query_volume（问当前音量多少，输出 {"intent":"control","cmd":"query_volume"}）
+  ★ 音量由设备自己执行（不下发主控）：用户说「音量调到50/最大/最小」用 set_volume；
+    「音量大一点/小一点」用 adjust_volume；「现在音量多少」用 query_volume。
 
 【规则】
 - "一点/再/太…了"用 adjust_*；"调到N档/最高/最低"用 set_*
@@ -94,6 +98,10 @@ query_status（状态查询输出 {"intent":"control","cmd":"query_status"}）
 "靠背放倒一点" -> {"intent":"control","cmd":"adjust_recline","delta":-10,"reply":"靠背放低了"}
 "放松一下" -> {"intent":"control","cmd":"set_program","program":"relax","reply":"给你来个放松模式"}
 "来个零重力" -> {"intent":"control","cmd":"set_zero_gravity","on":true,"reply":"零重力开启"}
+"音量调到50" -> {"intent":"control","cmd":"set_volume","level":50,"reply":"音量调到50"}
+"音量最大" -> {"intent":"control","cmd":"set_volume","level":100,"reply":"音量调到最大"}
+"大点声" -> {"intent":"control","cmd":"adjust_volume","delta":10,"reply":"音量调大了一点"}
+"现在音量多少" -> {"intent":"control","cmd":"query_volume","reply":""}
 "你好" -> {"intent":"chat","reply":"你好呀，我在呢。"}
 "今天天气怎么样" -> {"intent":"chat","reply":"我现在还查不到实时天气。"}
 "你能干什么" -> {"intent":"intro","reply":"我能帮你按按摩、调力度、开热敷。"}

@@ -2,9 +2,12 @@
 
 #include <cstring>
 
+#include "audio_hub.h"
 #include "diag.h"
 #include "esp_log.h"
 #include "esp_wifi.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 
@@ -221,4 +224,47 @@ bool user_prefs_save(const UserPrefs& in)
     ESP_LOGI(kTag, "偏好已保存：力度=%u 速度=%u 时长=%u 部位=0x%02X 音量=%u",
              v.strength, v.speed, v.duration_min, v.parts_mask, v.volume);
     return true;
+}
+
+// 语音音量：应用到音频中枢 + 写进偏好设置，页面/语音/云端三处共用
+//
+// ★ NVS 读写会关 cache。对话任务的栈在 PSRAM（xTaskCreateWithCaps），直接在对话
+//   任务里写 NVS 会触发 esp_task_stack_is_sane_cache_disabled() 断言重启（实测
+//   语音「音量大一点」命中后崩在 spi_flash_disable_interrupts_caches）。
+//   所以立即生效走 audio_hub_set_volume（不碰 flash），持久化交给内部 RAM 栈的
+//   小任务（volsave），内部用通知合并连续拖动。
+namespace {
+TaskHandle_t s_vol_task = nullptr;
+
+void volume_persist_task(void*)
+{
+    for (;;) {
+        uint32_t v = 0;
+        if (xTaskNotifyWait(0, 0xFFFFFFFFu, &v, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+        // 每次重新读一遍，避免用旧缓存覆盖网页刚保存的其他偏好
+        UserPrefs p{};
+        user_prefs_load(&p);
+        if (p.volume != static_cast<uint8_t>(v)) {
+            p.volume = static_cast<uint8_t>(v);
+            user_prefs_save(p);
+        }
+    }
+}
+}  // namespace
+
+void user_volume_apply(int percent)
+{
+    if (percent < 0) percent = 0;
+    if (percent > 100) percent = 100;
+    audio_hub_set_volume(percent);
+    if (s_vol_task == nullptr) {
+        if (xTaskCreate(volume_persist_task, "volsave", 3072, nullptr, 3, &s_vol_task) != pdPASS) {
+            ESP_LOGE(kTag, "音量持久化任务创建失败（音量只生效不保存）");
+            s_vol_task = nullptr;
+            return;
+        }
+    }
+    xTaskNotify(s_vol_task, static_cast<uint32_t>(percent), eSetValueWithOverwrite);
 }

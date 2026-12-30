@@ -189,7 +189,21 @@ static const LocalCmdEntry kLocalCmds[] = {
     {103, "xiao sheng dian", "小声点", R"({"cmd":"volume_down"})"},
     {103, "sheng yin xiao dian", "声音小点", R"({"cmd":"volume_down"})"},
     {103, "yin liang tiao xiao", "音量调小", R"({"cmd":"volume_down"})"},
+    {102, "yin liang da yi dian", "音量大一点", R"({"cmd":"volume_up"})"},
+    {102, "sheng yin da yi dian", "声音大一点", R"({"cmd":"volume_up"})"},
+    {102, "da yi dian sheng", "大一点声", R"({"cmd":"volume_up"})"},
+    {102, "yin liang zeng da", "音量增大", R"({"cmd":"volume_up"})"},
+    {103, "yin liang xiao yi dian", "音量小一点", R"({"cmd":"volume_down"})"},
+    {103, "sheng yin xiao yi dian", "声音小一点", R"({"cmd":"volume_down"})"},
+    {103, "xiao yi dian sheng", "小一点声", R"({"cmd":"volume_down"})"},
+    {103, "yin liang jian xiao", "音量减小", R"({"cmd":"volume_down"})"},
+    {104, "yin liang duo shao", "音量多少", R"({"cmd":"query_volume"})"},
+    {104, "xian zai yin liang duo shao", "现在音量多少", R"({"cmd":"query_volume"})"},
+    {104, "yin liang shi duo shao", "音量是多少", R"({"cmd":"query_volume"})"},
+    {104, "yin liang duo da", "音量多大", R"({"cmd":"query_volume"})"},
+    {104, "dang qian yin liang", "当前音量", R"({"cmd":"query_volume"})"},
+    {104, "sheng yin duo da", "声音多大", R"({"cmd":"query_volume"})"},
 };
 
 static constexpr int kLocalCmdCount = static_cast<int>(sizeof(kLocalCmds) / sizeof(kLocalCmds[0]));
-static constexpr int kLocalCmdMaxId = 103;
+static constexpr int kLocalCmdMaxId = 104;

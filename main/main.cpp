@@ -36,6 +36,7 @@
 
 #include "cJSON.h"
 #include "mdns.h"
+#include "volume_prompt.h"
 #include "asr_client.h"
 #include "diag.h"
 #include "llm_client.h"
@@ -918,6 +919,134 @@ void conv_submit(const int16_t* pcm, size_t samples)
 static WakeWord* g_wake_ptr = nullptr;   // 给文件作用域的回调用
 static WakeWord* wake_ptr() { return g_wake_ptr; }
 
+// ---------------------------------------------------------------------------
+// 语音音量（页面 / 语音 / 云端控制共用）
+//   设备自己调音量：立即生效并保存进 UserPrefs，不下发主控。
+// ---------------------------------------------------------------------------
+
+// 云端控制指令里的音量类：set_volume / adjust_volume / query_volume
+static bool is_volume_cmd_json(const char* json)
+{
+    if (json == nullptr) {
+        return false;
+    }
+    cJSON* root = cJSON_Parse(json);
+    if (root == nullptr) {
+        return false;
+    }
+    cJSON* c = cJSON_GetObjectItem(root, "cmd");
+    bool yes = false;
+    if (cJSON_IsString(c)) {
+        const char* cmd = c->valuestring;
+        yes = (std::strcmp(cmd, "set_volume") == 0) ||
+              (std::strcmp(cmd, "adjust_volume") == 0) ||
+              (std::strcmp(cmd, "query_volume") == 0);
+    }
+    cJSON_Delete(root);
+    return yes;
+}
+
+// 执行音量类云端指令。返回 false = JSON 不合法或参数缺失。
+static bool volume_cmd_apply(const char* json)
+{
+    if (json == nullptr) {
+        return false;
+    }
+    cJSON* root = cJSON_Parse(json);
+    if (root == nullptr) {
+        return false;
+    }
+    cJSON* c = cJSON_GetObjectItem(root, "cmd");
+    const char* cmd = cJSON_IsString(c) ? c->valuestring : "";
+    bool ok = true;
+    if (std::strcmp(cmd, "set_volume") == 0) {
+        cJSON* lv = cJSON_GetObjectItem(root, "level");
+        if (!cJSON_IsNumber(lv)) {
+            ok = false;
+        } else {
+            user_volume_apply(static_cast<int>(lv->valuedouble));
+        }
+    } else if (std::strcmp(cmd, "adjust_volume") == 0) {
+        cJSON* d = cJSON_GetObjectItem(root, "delta");
+        if (!cJSON_IsNumber(d)) {
+            ok = false;
+        } else {
+            user_volume_apply(audio_hub_get_volume() + static_cast<int>(d->valuedouble));
+        }
+    } else if (std::strcmp(cmd, "query_volume") == 0) {
+        // 只查询，无副作用
+    } else {
+        ok = false;
+    }
+    cJSON_Delete(root);
+    return ok;
+}
+
+// 音量指令的回执话术（用执行后的当前音量）
+static std::string volume_cmd_reply_text(const char* json)
+{
+    const int v = audio_hub_get_volume();
+    const bool query = (json != nullptr && std::strstr(json, "query_volume") != nullptr);
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), query ? "当前音量是百分之%d。" : "音量已调到百分之%d。", v);
+    return std::string(buf);
+}
+
+// 本地命令词里的音量指令（volume_up / volume_down / query_volume）。
+//   speak=true  → TTS 回一句（普通对话；播报期间会暂停录音到播完）
+//   speak=false → 静默执行（播放窗口 / 没网络）
+// 返回 true 表示这条是音量指令，已处理（上层直接 return，不再走云端/主控）。
+static bool handle_volume_local_cmd(const std::string& cmd, bool speak)
+{
+    const bool up = cmd.find("volume_up") != std::string::npos;
+    const bool down = cmd.find("volume_down") != std::string::npos;
+    const bool query = cmd.find("query_volume") != std::string::npos;
+    if (!up && !down && !query) {
+        return false;
+    }
+    if (up || down) {
+        user_volume_apply(audio_hub_get_volume() + (up ? 10 : -10));
+    }
+    const int v = audio_hub_get_volume();
+    ESP_LOGI(kTag, "【音量】语音%s -> %d%%", query ? "查询" : (up ? "调大" : "调小"), v);
+    if (speak) {
+        // 优先本地拼接素材（不联网、零延迟）；素材不可用时回退云端 TTS
+        if (!volume_prompt_play(v, !query)) {
+            tts_speak(query ? ("当前音量是百分之" + std::to_string(v) + "。")
+                            : ("音量已调到百分之" + std::to_string(v) + "。"));
+        }
+    }
+    return true;
+}
+
+// 异步播放音量播报（唤醒任务里不能阻塞，用独立任务）：优先本地素材，否则回退 TTS
+static void volume_reply_async(int volume, bool for_set)
+{
+    struct Args {
+        int volume;
+        bool for_set;
+    };
+    auto* a = static_cast<Args*>(malloc(sizeof(Args)));
+    if (a == nullptr) {
+        return;
+    }
+    a->volume = volume;
+    a->for_set = for_set;
+    if (xTaskCreateWithCaps(
+            [](void* arg) {
+                auto* p = static_cast<Args*>(arg);
+                if (!volume_prompt_play(p->volume, p->for_set)) {
+                    tts_speak(p->for_set ? ("音量已调到百分之" + std::to_string(p->volume) + "。")
+                                         : ("当前音量是百分之" + std::to_string(p->volume) + "。"));
+                }
+                free(p);
+                vTaskDelete(nullptr);
+            },
+            "volreply", 8 * 1024, a, 4, nullptr, MALLOC_CAP_SPIRAM) != pdPASS) {
+        free(a);
+    }
+}
+
 // 播放窗口指令处理：音乐/TTS 正在播时录到的一句话，只认本地指令。
 // ⚠️ 这个函数在【唤醒任务】里同步执行，必须快（本地 MultiNet 约 200~400ms）。
 //    不能走对话队列——播报时对话任务正忙着跑 TTS，进队列会被当成"上一段还在处理"丢掉。
@@ -936,18 +1065,23 @@ static void handle_playback_command(const int16_t* pcm, size_t samples)
         return;
     }
     // 1) 音量
-    if (cmd.find("volume_up") != std::string::npos) {
-        int v = audio_hub_get_volume() + 10;
-        if (v > 100) v = 100;
-        audio_hub_set_volume(v);
-        ESP_LOGI(kTag, "【播放窗口】音量 -> %d%%", v);
+    if (cmd.find("volume_up") != std::string::npos ||
+        cmd.find("volume_down") != std::string::npos) {
+        // 正在播报/放歌时调音量：静默生效（马上能听出变化，不打断播放）
+        handle_volume_local_cmd(cmd, false);
         return;
     }
-    if (cmd.find("volume_down") != std::string::npos) {
-        int v = audio_hub_get_volume() - 10;
-        if (v < 10) v = 10;
-        audio_hub_set_volume(v);
-        ESP_LOGI(kTag, "【播放窗口】音量 -> %d%%", v);
+    if (cmd.find("query_volume") != std::string::npos) {
+        // 播放中问音量：停掉当前播放，异步播报当前音量（唤醒任务里不能阻塞在 TTS 上）
+        const int v = audio_hub_get_volume();
+        ESP_LOGI(kTag, "【播放窗口】音量查询 -> %d%%", v);
+        if (music_is_playing()) {
+            music_stop();
+            if (wake_ptr() != nullptr) wake_ptr()->set_music_window(false);
+        }
+        tts_abort_now();
+        audio_hub_request_preempt(AUDIO_PRIO_PROMPT);
+        volume_reply_async(v, false);
         return;
     }
     // 2) 「停」：音乐和 TTS 都停，立刻掐断
@@ -1134,6 +1268,11 @@ extern "C" void app_main(void)
                 if (!music_is_playing() && local_asr_recognize(pcm, samples, &local_cmd)) {
                     ESP_LOGI(kTag, "【本地】网络未就绪，但本地识别命中，直接执行");
                     local_play_ack();
+                    if (handle_volume_local_cmd(local_cmd, false)) {
+                        // 音量不依赖网络：离线也能调；没有 TTS 就不念数字
+                        wake.cancel_follow_up();
+                        return;
+                    }
                     if (validate_command(local_cmd)) {
                         uart_link_send_command(local_cmd);
                     }
@@ -1239,6 +1378,10 @@ extern "C" void app_main(void)
                         }
                         local_play_bye();       // 「好的，有需要随时叫我」
                         wake.sleep_now();       // 停录音，等重新唤醒
+                        return;
+                    }
+                    // 音量指令（调大/调小/问当前音量）：设备本地处理，不联网、不下发主控
+                    if (handle_volume_local_cmd(local_cmd, true)) {
                         return;
                     }
                     if (validate_command(local_cmd)) {
@@ -1411,6 +1554,7 @@ extern "C" void app_main(void)
             //   指令下发失败时不播"已为您…"，改播"指令没送到"。
             bool ctrl_mode = false;
             bool ctrl_ack  = false;
+            bool ctrl_volume = false;   // 音量类：设备本地执行，不下发主控
             std::string ctrl_cmd;
 
             reply_player_begin();
@@ -1427,17 +1571,25 @@ extern "C" void app_main(void)
                             std::strstr(cmd, "\"actions\"") == nullptr) {   // 多动作走原来的路径
                             ctrl_mode = true;
                             ctrl_cmd = cmd;
+                            ctrl_volume = is_volume_cmd_json(cmd);
+                            if (ctrl_volume) {
+                                // 音量：设备自己执行，不下发主控
+                                ctrl_ack = volume_cmd_apply(cmd);
+                                ESP_LOGI(kTag, "【控制】音量本地执行（%s）：%s",
+                                         ctrl_ack ? "ok" : "失败", cmd);
+                            } else {
 #if CONFIG_AMYAI_CMD_WAIT_ACK
-                            ctrl_ack = validate_command(cmd) && uart_link_send_command(cmd);
+                                ctrl_ack = validate_command(cmd) && uart_link_send_command(cmd);
 #else
-                            // 没接主控时：发出去就算成功，不等 ACK
-                            ctrl_ack = validate_command(cmd);
-                            if (ctrl_ack) {
-                                uart_link_send_notify(cmd);
-                            }
+                                // 没接主控时：发出去就算成功，不等 ACK
+                                ctrl_ack = validate_command(cmd);
+                                if (ctrl_ack) {
+                                    uart_link_send_notify(cmd);
+                                }
 #endif
-                            ESP_LOGI(kTag, "【控制】提前下发（%s）：%s",
-                                     ctrl_ack ? "ok" : "失败", cmd);
+                                ESP_LOGI(kTag, "【控制】提前下发（%s）：%s",
+                                         ctrl_ack ? "ok" : "失败", cmd);
+                            }
                         }
                     }
                     // 控制类：回执统一走本地缓存（不复用模型这句话），这里丢弃流式文字
@@ -1455,7 +1607,17 @@ extern "C" void app_main(void)
 
             // ---- 控制类：指令已经提前下发，这里只播统回执（本地缓存） ----
             if (ctrl_mode) {
-                if (!ctrl_ack) {
+                if (ctrl_volume) {
+                    // 音量：本地执行 + 本地拼接素材回执（不可用时回退 TTS）
+                    if (ctrl_ack) {
+                        const bool for_set = (ctrl_cmd.find("query_volume") == std::string::npos);
+                        if (!volume_prompt_play(audio_hub_get_volume(), for_set)) {
+                            tts_speak(volume_cmd_reply_text(ctrl_cmd.c_str()));
+                        }
+                    } else {
+                        tts_speak("音量没调成，你再说一次。");
+                    }
+                } else if (!ctrl_ack) {
                     tts_speak("指令没送到。");
                 } else if (!play_ctrl_reply(ctrl_cmd)) {
                     local_play_ok();
@@ -1563,6 +1725,15 @@ extern "C" void app_main(void)
                 }
             } else {
                 // control（或老格式没有 intent 字段）
+                // 音量类指令由设备本地执行，不下发主控（校验前拦截）
+                if (is_volume_cmd_json(reply.c_str())) {
+                    const bool okv = volume_cmd_apply(reply.c_str());
+                    ESP_LOGI(kTag, "【控制】音量本地执行（%s）：%s",
+                             okv ? "ok" : "失败", reply.c_str());
+                    reply_player_wait_done(20000);
+                    cJSON_Delete(root);
+                    return;
+                }
                 if (!validate_command(reply)) {
                     ESP_LOGW(kTag, "指令不合法，不下发给主控");
                     tts_speak("这个我不太确定，先不动。");
@@ -1613,6 +1784,16 @@ extern "C" void app_main(void)
         });
     // 播放窗口（音乐/TTS 播放中）录到的指令：在唤醒任务里同步处理
     wake.set_playback_cmd(handle_playback_command);
+
+    // ★ 开机应用 NVS 里保存的用户音量（之前只存不读，重启就回到音频中枢默认的 50%）
+    {
+        UserPrefs p{};
+        user_prefs_load(&p);
+        audio_hub_set_volume(p.volume);
+        ESP_LOGI(kTag, "开机应用用户音量：%u%%", p.volume);
+    }
+    // ★ 本地音量播报素材（storage 分区）：可用则语音回复零延迟、不联网
+    volume_prompt_init();
 
     // ★ 升级期间全停（参考主流做法：带机械动作的产品升级前必须停业务）
     //   开始：停音乐、停播报、暂停语音监听、通知主控"我要升级了"

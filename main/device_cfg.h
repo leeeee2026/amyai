@@ -65,3 +65,7 @@ bool user_prefs_save(const UserPrefs& in);
 
 // 把默认值填进 out（出厂状态）
 void user_prefs_defaults(UserPrefs* out);
+
+// 设置语音音量（0-100）：立即应用到音频中枢 + 保存进 UserPrefs。
+// 页面 /volume、语音「音量大一点」、云端 set_volume 都走这里，保证三处一致。
+void user_volume_apply(int percent);

@@ -13,7 +13,9 @@
 #include <vector>
 
 #include "cJSON.h"
+#include "audio_hub.h"
 #include "device_cfg.h"
+#include "local_cue.h"
 #include "ota_manager.h"
 #include "diag.h"
 #include "esp_err.h"
@@ -521,6 +523,7 @@ esp_err_t handle_save(httpd_req_t* req)
         user_profile_save(prof);      // 顺手保存（页面没填就是保持原值）
         if (has_prefs) {
             user_prefs_save(prefs);
+            user_volume_apply(prefs.volume);   // 音量立即生效
             if (!prefs_uart.empty()) {
                 uart_link_send_notify(prefs_uart);
             }
@@ -553,6 +556,7 @@ esp_err_t handle_save(httpd_req_t* req)
             return ESP_OK;
         }
         ESP_LOGI(kTag, "偏好已保存，开始下发主控");
+        user_volume_apply(prefs.volume);   // 音量立即生效（不用等重启）
         if (!prefs_uart.empty()) {
             uart_link_send_notify(prefs_uart);
         }
@@ -586,6 +590,58 @@ esp_err_t handle_prov(httpd_req_t* req)
     ESP_LOGW(kTag, "→ POST /prov 配网模式=%s", on ? "开" : "关");
     httpd_resp_set_type(req, "application/json");
     httpd_resp_sendstr(req, on ? R"({"ok":true,"prov":true})" : R"({"ok":true,"prov":false})");
+    return ESP_OK;
+}
+
+// ---- 音量（页面实时调节） ----
+// GET  /volume                  -> {"ok":true,"volume":当前值}
+// POST /volume {"volume":0-100} -> 立即生效并保存
+// POST /volume/test             -> 试听（播本地「好的」提示音）
+esp_err_t handle_volume_get(httpd_req_t* req)
+{
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "{\"ok\":true,\"volume\":%d}", audio_hub_get_volume());
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_sendstr(req, buf);
+    return ESP_OK;
+}
+
+esp_err_t handle_volume_post(httpd_req_t* req)
+{
+    char body[128];
+    if (read_body(req, body, sizeof(body)) <= 0) {
+        httpd_resp_sendstr(req, R"({"ok":false,"error":"请求为空"})");
+        return ESP_OK;
+    }
+    cJSON* r = cJSON_Parse(body);
+    cJSON* j = (r != nullptr) ? cJSON_GetObjectItem(r, "volume") : nullptr;
+    if (j == nullptr || !cJSON_IsNumber(j)) {
+        if (r != nullptr) {
+            cJSON_Delete(r);
+        }
+        httpd_resp_sendstr(req, R"({"ok":false,"error":"音量格式错误"})");
+        return ESP_OK;
+    }
+    int v = j->valueint;
+    cJSON_Delete(r);
+    if (v < 0) v = 0;
+    if (v > 100) v = 100;
+    user_volume_apply(v);
+    ESP_LOGI(kTag, "→ POST /volume = %d%%", v);
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "{\"ok\":true,\"volume\":%d}", audio_hub_get_volume());
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr(req, buf);
+    return ESP_OK;
+}
+
+esp_err_t handle_volume_test(httpd_req_t* req)
+{
+    ESP_LOGI(kTag, "→ POST /volume/test 试听（音量 %d%%）", audio_hub_get_volume());
+    local_play_ack();   // 本地「好的」提示音（不依赖网络）
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr(req, R"({"ok":true})");
     return ESP_OK;
 }
 
@@ -714,7 +770,7 @@ esp_err_t handle_ota_cancel(httpd_req_t* req)
 bool start_http_impl()
 {
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
-    cfg.max_uri_handlers = 20;   // 8 个业务接口 + 4 个 OTA + 6 个 captive 探测，留余量
+    cfg.max_uri_handlers = 24;   // 业务接口(含音量 GET/POST/test) + 4 个 OTA + 6 个 captive 探测，留余量
     cfg.lru_purge_enable = true;
     cfg.server_port      = 80;
     cfg.stack_size       = 6144;   // 处理 JSON 用，稍微给足一点
@@ -769,6 +825,25 @@ bool start_http_impl()
     u_prov.method = HTTP_POST;
     u_prov.handler = handle_prov;
     httpd_register_uri_handler(s_server, &u_prov);
+
+    // ---- 音量 ----
+    httpd_uri_t u_volume_get = {};
+    u_volume_get.uri = "/volume";
+    u_volume_get.method = HTTP_GET;
+    u_volume_get.handler = handle_volume_get;
+    httpd_register_uri_handler(s_server, &u_volume_get);
+
+    httpd_uri_t u_volume_post = {};
+    u_volume_post.uri = "/volume";
+    u_volume_post.method = HTTP_POST;
+    u_volume_post.handler = handle_volume_post;
+    httpd_register_uri_handler(s_server, &u_volume_post);
+
+    httpd_uri_t u_volume_test = {};
+    u_volume_test.uri = "/volume/test";
+    u_volume_test.method = HTTP_POST;
+    u_volume_test.handler = handle_volume_test;
+    httpd_register_uri_handler(s_server, &u_volume_test);
 
     httpd_uri_t u_save = {};
     u_save.uri = "/save";

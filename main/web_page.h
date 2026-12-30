@@ -368,7 +368,14 @@ body::before{content:"";position:fixed;inset:0;pointer-events:none;
     <div class="card">
       <h2><span class="bar"></span>语音与对话</h2>
       <div class="row"><label>音量</label>
-        <div class="slider"><input type="range" min="0" max="100" value="70" id="vol" oninput="volCh(this)"><span class="val" id="volv">70%</span></div></div>
+        <div class="slider"><input type="range" min="0" max="100" value="70" id="vol" oninput="volCh(this)" onchange="volApply()"><span class="val" id="volv">70%</span></div></div>
+      <div class="row"><label>微调</label>
+        <div class="seg">
+          <button type="button" onclick="volStep(-10)">－</button>
+          <button type="button" onclick="volTest()">试听</button>
+          <button type="button" onclick="volStep(10)">＋</button>
+        </div></div>
+      <p class="tip">拖动滑块立即生效（手机上也能在播放时直接调）；「试听」播一段本地提示音。</p>
       <div class="row"><label>语速</label>
         <div class="seg" id="ttsSpeed"><button onclick="pick(this)">慢</button><button onclick="pick(this)">标准</button><button onclick="pick(this)">快</button></div></div>
       <div class="row"><label>音色</label>
@@ -564,7 +571,34 @@ function setMask(id,m){
     if(m&(1<<i)){kids[i].classList.add('on')}else{kids[i].classList.remove('on')}
   }
 }
-function volCh(el){$('volv').textContent=el.value+'%';el.style.setProperty('--p',el.value+'%')}
+function volCh(el){
+  $('volv').textContent=el.value+'%';
+  el.style.setProperty('--p',el.value+'%');
+  // 拖动时防抖 200ms 后实时下发（不等「保存」），松手立刻生效
+  if(volTimer)clearTimeout(volTimer);
+  volTimer=setTimeout(function(){volPush(parseInt($('vol').value,10))},200);
+}
+var volTimer=null;
+function volPush(v){
+  fetch('/volume',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({volume:v})})
+    .then(function(r){return r.json()}).then(function(j){
+      if(j&&j.ok){$('volv').textContent=j.volume+'%'}
+    }).catch(function(){});
+}
+function volApply(){
+  if(volTimer){clearTimeout(volTimer);volTimer=null}
+  volPush(parseInt($('vol').value,10));
+}
+function volStep(d){
+  var v=parseInt($('vol').value,10)+d;
+  if(v<0)v=0; if(v>100)v=100;
+  $('vol').value=v; $('volv').textContent=v+'%'; $('vol').style.setProperty('--p',v+'%');
+  volPush(v);
+}
+function volTest(){
+  volApply();
+  fetch('/volume/test',{method:'POST'}).catch(function(){});
+}
 
 // ---- Wi-Fi 卡两种视图：已连接 / 配网表单 ----
 function renderWifi(){
